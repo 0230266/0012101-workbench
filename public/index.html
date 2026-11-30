@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>多模型 AI 工作台</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236f7bff'/%3E%3Ctext x='16' y='22' font-size='17' text-anchor='middle' fill='white' font-family='sans-serif'%3EAI%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="logo">AI</div>
+      <div class="brand-text">
+        <h1>多模型工作台</h1>
+        <p>Multi-Model Workbench</p>
+      </div>
+    </div>
+
+    <button class="btn-new" id="btn-new"><span>＋</span> 新建对话</button>
+
+    <div class="side-search">
+      <input id="conv-search" placeholder="搜索对话…" autocomplete="off">
+    </div>
+
+    <div class="conv-list" id="conv-list"></div>
+
+    <div class="side-foot">
+      <button id="btn-settings" class="btn-ghost">
+        <span class="ico">⚙</span> 服务商与密钥
+      </button>
+      <div class="side-note" id="side-note">本地运行 · 密钥只存在本机</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn only-mobile" id="btn-menu" title="菜单">☰</button>
+      <div class="picker">
+        <select id="provider-select" title="服务商"></select>
+        <select id="model-select" title="模型"></select>
+        <input id="model-input" class="hidden" placeholder="输入模型 ID 后回车" autocomplete="off">
+      </div>
+      <div class="top-actions">
+        <button id="btn-compare" class="btn-ghost" title="多模型对比"><span class="ico">⇄</span><span class="lbl">对比</span></button>
+        <button id="btn-collab" class="btn-ghost" title="多模型协作"><span class="ico">⇆</span><span class="lbl">协作</span></button>
+        <button id="btn-params" class="btn-ghost" title="参数设置"><span class="ico">⚙</span><span class="lbl">参数</span></button>
+        <button id="btn-export" class="btn-ghost" title="导出当前对话"><span class="ico">↓</span><span class="lbl">导出</span></button>
+      </div>
+    </header>
+
+    <div class="chat" id="chat"></div>
+
+    <div class="composer" id="composer">
+      <div class="composer-inner">
+        <textarea id="input" rows="1" placeholder="输入消息…  Enter 发送 / Shift + Enter 换行"></textarea>
+        <button id="btn-send" class="btn-send" title="发送">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+        </button>
+      </div>
+      <div class="composer-hint" id="hint">当前模型 —</div>
+    </div>
+  </main>
+</div>
+
+<!-- 参数面板 -->
+<div class="popover hidden" id="params-panel">
+  <div class="pop-head">生成参数</div>
+  <div class="pop-body">
+    <label class="field">
+      <span class="field-label">Temperature <b id="temp-val">0.7</b></span>
+      <input type="range" id="temp-range" min="0" max="2" step="0.1" value="0.7">
+      <span class="field-tip">越低越稳定，越高越发散</span>
+    </label>
+    <label class="field">
+      <span class="field-label">最大输出 Tokens</span>
+      <input type="number" id="max-tokens" min="1" max="32000" step="1" value="4096">
+    </label>
+    <label class="field">
+      <span class="field-label">系统提示词</span>
+      <textarea id="system-prompt" rows="4" placeholder="例如：你是一名严谨的技术顾问，回答简洁、直接给结论。"></textarea>
+    </label>
+  </div>
+  <div class="pop-foot">
+    <button class="btn-ghost" id="btn-reset-params">恢复默认</button>
+    <button class="btn-primary" id="btn-save-params">完成</button>
+  </div>
+</div>
+
+<!-- 服务商与密钥 -->
+<div class="modal hidden" id="settings-modal">
+  <div class="modal-box wide">
+    <div class="modal-head">
+      <h2>服务商与密钥</h2>
+      <button class="icon-btn" data-close="settings-modal">✕</button>
+    </div>
+    <div class="modal-body" id="settings-body"></div>
+    <div class="modal-foot">
+      <span class="modal-tip">密钥仅保存在本机浏览器 localStorage，不会上传到任何服务器；也可以写在项目根目录的 config.json 里由本地服务读取。</span>
+      <div class="foot-btns">
+        <button class="btn-ghost" data-close="settings-modal">关闭</button>
+        <button class="btn-primary" id="btn-save-settings">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 对比模式 -->
+<div class="modal hidden" id="compare-modal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2>多模型对比</h2>
+      <button class="icon-btn" data-close="compare-modal">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-desc">同一条提问会同时发送给最多 3 个模型，并排展示回答。对比结果会保存在当前对话里。</p>
+      <div class="slots" id="slots"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="modal-tip">只填入需要的槽位即可</span>
+      <div class="foot-btns">
+        <button class="btn-ghost" id="btn-compare-off">关闭对比模式</button>
+        <button class="btn-primary" id="btn-compare-save">开始对比</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 协作模式 -->
+<div class="modal hidden" id="collab-modal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2>多模型协作</h2>
+      <button class="icon-btn" data-close="collab-modal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="seg" id="collab-mode">
+        <button class="seg-btn active" data-mode="moa">汇总</button>
+        <button class="seg-btn" data-mode="relay">接力</button>
+        <button class="seg-btn" data-mode="review">评审</button>
+      </div>
+      <p class="modal-desc" id="collab-desc"></p>
+      <div class="slots" id="collab-slots"></div>
+      <div class="agg-row" id="agg-row">
+        <label class="agg-label">汇总模型</label>
+        <div class="agg-picker">
+          <select id="agg-provider"></select>
+          <select id="agg-model"></select>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="modal-tip">协作过程会完整展示在对话里，可随时停止</span>
+      <div class="foot-btns">
+        <button class="btn-ghost" id="btn-collab-off">关闭协作模式</button>
+        <button class="btn-primary" id="btn-collab-save">开始协作</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
