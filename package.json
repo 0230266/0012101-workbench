@@ -1,0 +1,13 @@
+{
+  "name": "ai-multi-model-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本地多模型 AI 工作台：一个界面接入 OpenAI / Claude / Gemini / DeepSeek 等多家大模型",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "providers": {
+    "deepseek": { "apiKey": "sk-你的-deepseek-key" },
+    "openai": { "apiKey": "sk-你的-openai-key", "baseUrl": "https://api.openai.com/v1" }
+  }
+}
