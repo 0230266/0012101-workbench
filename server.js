@@ -619,9 +619,9 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log('');
-  console.log('  ╭───────────────────────────────────────╮');
+  console.log('  ╭──────────────────────────────────────────╮');
   console.log('  │   多模型 AI 工作台已启动                 │');
-  console.log('  ╰───────────────────────────────────────╯');
+  console.log('  ╰──────────────────────────────────────────╯');
   console.log(`  地址:  http://localhost:${PORT}`);
   console.log(`  配置:  ${fs.existsSync(CONFIG_PATH) ? CONFIG_PATH : '（未使用 config.json，密钥保存在浏览器）'}`);
   console.log('');
