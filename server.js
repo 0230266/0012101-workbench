@@ -878,6 +878,67 @@ async function handleTest(req, res) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* 资料库检索（RAG）：转调本机「文件管理系统」的全文检索接口             */
+/* ------------------------------------------------------------------ */
+function ragConfig() {
+  const cfg = loadConfig();
+  const r = (cfg && cfg.rag) || {};
+  const limit = Number(r.limit);
+  return {
+    baseUrl: normBase(r.baseUrl || 'http://127.0.0.1:8765'),
+    token: typeof r.token === 'string' ? r.token.trim() : '',
+    limit: Number.isFinite(limit) && limit > 0 ? Math.min(limit, 20) : 5,
+  };
+}
+
+function sendRagStatus(res) {
+  const d = ragConfig();
+  json(res, 200, { ok: !!d.token, baseUrl: d.baseUrl, hasToken: !!d.token, limit: d.limit });
+}
+
+async function handleRag(req, res) {
+  const body = await readJson(req, 256 * 1024);
+  const d = ragConfig();
+  const baseUrl = normBase(body.baseUrl || d.baseUrl);
+  const token = String(body.token || d.token || '').trim();
+  const query = String(body.query || '').trim();
+  const badBase = checkBaseUrl(baseUrl);
+  if (badBase) return json(res, 400, { error: badBase });
+  if (!query) return json(res, 400, { error: '检索词为空' });
+  if (!token) {
+    return json(res, 400, {
+      error: '资料库未配置访问令牌：在 config.json 里加 "rag": {"baseUrl":"http://127.0.0.1:8765","token":"..."}',
+    });
+  }
+  const limit = Math.min(Math.max(Number(body.limit) || d.limit, 1), 20);
+  const url = baseUrl + '/api/search/fulltext?kw=' + encodeURIComponent(query) +
+    '&scope=all&page=1&pageSize=' + Math.max(limit * 2, 10);
+  const resp = await fetchUpstream(url, { headers: { authorization: 'Bearer ' + token } });
+  const text = await resp.text().catch(() => '');
+  if (!resp.ok) {
+    return json(res, 200, { ok: false, error: extractError(text) || 'HTTP ' + resp.status });
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return json(res, 200, { ok: false, error: '资料库返回内容不是合法 JSON' });
+  }
+  const files = Array.isArray(data.files) ? data.files : [];
+  const hits = files.slice(0, limit).map((f) => ({
+    name: String(f.name || ''),
+    location: String(f.location || ''),
+    archive: String(f.archiveName || ''),
+    snippet: String(f.snippet || '').slice(0, 800),
+  }));
+  const ctx = hits.map((h, i) =>
+    '[' + (i + 1) + '] ' + h.name + (h.archive ? '（' + h.archive + '）' : '') +
+    (h.snippet ? '\n' + h.snippet : '')
+  ).join('\n\n');
+  json(res, 200, { ok: true, query, total: data.total || 0, hits, text: ctx });
+}
+
 function sendProviders(res) {
   const cfg = loadConfig();
   json(res, 200, {
@@ -940,6 +1001,8 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/chat' && req.method === 'POST') return await handleChat(req, res);
     if (pathname === '/api/list-models' && req.method === 'POST') return await handleListModels(req, res);
     if (pathname === '/api/test' && req.method === 'POST') return await handleTest(req, res);
+    if (pathname === '/api/rag/status' && req.method === 'GET') return sendRagStatus(res);
+    if (pathname === '/api/rag' && req.method === 'POST') return await handleRag(req, res);
     if (pathname.startsWith('/api/')) return json(res, 404, { error: '接口不存在' });
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405);
