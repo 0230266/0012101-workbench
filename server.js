@@ -7,8 +7,21 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
+const { checkBaseUrl, originAllowed, tokenEqual } = require('./src/security');
+const { consumeSSE, startHeartbeat } = require('./src/sse');
+const { estimateCost } = require('./src/prices');
+const { logChat } = require('./src/logger');
+const pkg = require('./package.json');
+
+const VERSION = pkg.version || '0.0.0';
 const PORT = Number(process.env.PORT || 8787);
+// 请求体上限：默认 10MB（带图片的多模态消息也够用），可通过 MAX_BODY_BYTES 调整
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 10 * 1024 * 1024);
+// 本地 API token：防止本机其它程序直接调用 /api/chat 白嫖密钥；WORKBENCH_AUTH=off 可关闭（CI/脚本用）
+const AUTH_DISABLED = process.env.WORKBENCH_AUTH === 'off';
+const API_TOKEN = String(process.env.WORKBENCH_TOKEN || crypto.randomBytes(24).toString('hex'));
 const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONFIG_PATH = path.join(__dirname, 'config.json');
@@ -103,38 +116,7 @@ const PROVIDERS = [
   },
 ];
 
-// 单价表（美元 / 百万 tokens）：只用于估算费用展示，厂商调价后改这里就行
-const PRICES = {
-  openai: {
-    'gpt-4o': [2.5, 10], 'gpt-4o-mini': [0.15, 0.6],
-    'gpt-4.1': [2, 8], 'gpt-4.1-mini': [0.4, 1.6], 'gpt-4.1-nano': [0.1, 0.4],
-    'o4-mini': [0.9, 3.6],
-  },
-  anthropic: {
-    'claude-sonnet-4-5': [3, 15], 'claude-opus-4-1': [15, 30], 'claude-haiku-4-5': [1, 5],
-  },
-  gemini: {
-    'gemini-2.5-pro': [1.25, 10], 'gemini-2.5-flash': [0.3, 0.6], 'gemini-2.5-flash-lite': [0.15, 0.3],
-  },
-  deepseek: { 'deepseek-chat': [0.3, 0.6], 'deepseek-reasoner': [0.5, 1] },
-  zhipu: { 'glm-4.6': [0.6, 0.6] },
-  dashscope: { 'qwen3-max': [0.4, 1.2] },
-  moonshot: { 'kimi-k2-0905-preview': [0.6, 2.4] },
-};
-
-function estimateCost(provider, model, usage) {
-  if (!usage || typeof usage.input !== 'number' || typeof usage.output !== 'number') return null;
-  const table = PRICES[provider] || {};
-  const name = String(model || '');
-  let hit = null;
-  for (const key of Object.keys(table)) {
-    if (name === key || name.startsWith(key)) { hit = table[key]; break; }
-  }
-  if (!hit) return null;
-  const usd = (usage.input / 1e6) * hit[0] + (usage.output / 1e6) * hit[1];
-  return { usd: Number(usd.toFixed(6)), inputPer1M: hit[0], outputPer1M: hit[1] };
-}
-
+// 单价表已拆到 src/prices.js：界面展示费用估算，表里没有的型号返回 null
 const CONFIG_CACHE = { mtime: 0, data: {} };
 
 function loadConfig() {
@@ -181,36 +163,7 @@ function normBase(u) {
   return s;
 }
 
-// Base URL 只放行 http/https、不带账号密码，避免被塞进 file:// 之类的地址
-function checkBaseUrl(base) {
-  if (!base) return '请先填写 Base URL';
-  let parsed;
-  try {
-    parsed = new URL(base);
-  } catch {
-    return 'Base URL 不是合法地址';
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return 'Base URL 只支持 http / https';
-  }
-  if (parsed.username || parsed.password) {
-    return 'Base URL 不要带账号密码，密钥请填在 API Key 里';
-  }
-  return '';
-}
-
-function originAllowed(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true; // 命令行 / 本机脚本没有 Origin，放行
-  if (ALLOWED_ORIGINS.has(origin)) return true;
-  // 端口换了（PORT=8788）时仍认本机地址
-  try {
-    const o = new URL(origin);
-    return (o.hostname === '127.0.0.1' || o.hostname === 'localhost') && o.protocol === 'http:';
-  } catch {
-    return false;
-  }
-}
+// Base URL 校验（含私网拦截）拆到 src/security.js，见 checkBaseUrl
 
 // 带超时的 fetch：同时保留调用方传入的中断信号
 async function fetchWithTimeout(url, opts) {
@@ -245,8 +198,14 @@ async function fetchUpstream(url, opts) {
   return resp;
 }
 
-function readJson(req, limitBytes = 50 * 1024 * 1024) {
+function readJson(req, limitBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    // 有 Content-Length 时先拦，避免白白读进来再报错
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > limitBytes) {
+      reject(new Error(`请求体过大（上限 ${Math.round(limitBytes / 1024 / 1024)}MB）`));
+      return;
+    }
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
@@ -311,40 +270,8 @@ function sendReasoning(res, text, stats) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 上游流式解析                                                         */
+/* 上游流式解析：consumeSSE 在 src/sse.js                                */
 /* ------------------------------------------------------------------ */
-async function consumeSSE(resp, onObj, signal) {
-  if (!resp.body) throw new Error('上游返回为空');
-  const decoder = new TextDecoder();
-  let buf = '';
-  try {
-    for await (const chunk of resp.body) {
-      buf += decoder.decode(chunk, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx).replace(/\r$/, '');
-        buf = buf.slice(idx + 1);
-        if (!line || line.startsWith(':') || !line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (!data) continue;
-        if (data === '[DONE]') return;
-        let obj;
-        try { obj = JSON.parse(data); } catch { continue; }
-        onObj(obj);
-      }
-    }
-    const tail = buf.trim();
-    if (tail.startsWith('data:')) {
-      const data = tail.slice(5).trim();
-      if (data && data !== '[DONE]') {
-        try { onObj(JSON.parse(data)); } catch { /* ignore */ }
-      }
-    }
-  } catch (e) {
-    if (signal && signal.aborted) return;
-    throw e;
-  }
-}
 
 /* ------------------------------------------------------------------ */
 /* 消息格式转换                                                         */
@@ -575,6 +502,8 @@ async function streamOpenAI(opts, res, stats, signal) {
     if (obj.error) throw new Error(extractError(JSON.stringify(obj)));
     const ch = obj.choices && obj.choices[0];
     if (ch) {
+      // 因 max_tokens 被截断时给前端一个明确信号，而不是让用户以为模型答完了
+      if (ch.finish_reason === 'length') stats.truncated = true;
       const d = ch.delta || {};
       let text = '';
       if (typeof d.content === 'string') text = d.content;
@@ -651,6 +580,7 @@ async function streamAnthropic(opts, res, stats, signal) {
         }
       }
     } else if (ev.type === 'message_delta') {
+      if (ev.delta && ev.delta.stop_reason === 'max_tokens') stats.truncated = true;
       const u = ev.usage;
       if (u && typeof u.output_tokens === 'number') {
         stats.usage = {
@@ -700,6 +630,7 @@ async function streamGemini(opts, res, stats, signal) {
   await consumeSSE(resp, (obj) => {
     if (obj.error) throw new Error(extractError(JSON.stringify(obj)));
     const cand = obj.candidates && obj.candidates[0];
+    if (cand && cand.finishReason === 'MAX_TOKENS') stats.truncated = true;
     if (cand && cand.content && Array.isArray(cand.content.parts)) {
       for (const part of cand.content.parts) {
         if (!part) continue;
@@ -734,7 +665,7 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
   const key = String(apiKey || '').trim() || providerConfigKey(provider);
   const base = normBase(baseUrl || providerConfigBase(provider) || p.baseUrl);
   if (!base) throw new Error('请填写 Base URL');
-  const badBase = checkBaseUrl(base);
+  const badBase = checkBaseUrl(base, { allowLocal: p.id === 'ollama' || p.id === 'custom' });
   if (badBase) throw new Error(badBase);
   if (!key && !p.allowEmptyKey) throw new Error('缺少 API Key');
 
@@ -788,7 +719,9 @@ async function handleChat(req, res) {
 
   if (!model) return json(res, 400, { error: '请选择或填写模型 ID' });
   if (!baseUrl) return json(res, 400, { error: '请先填写 Base URL' });
-  const badBase = checkBaseUrl(baseUrl);
+  // Ollama / 自定义网关允许连本机与内网，其余服务商一律挡私网地址
+  const allowLocal = p.id === 'ollama' || p.id === 'custom';
+  const badBase = checkBaseUrl(baseUrl, { allowLocal });
   if (badBase) return json(res, 400, { error: badBase });
   if (!apiKey && !p.allowEmptyKey) {
     return json(res, 400, { error: `请先在「服务商与密钥」里填写 ${p.name} 的 API Key` });
@@ -804,7 +737,10 @@ async function handleChat(req, res) {
   });
 
   sseInit(res);
+  const stopHeartbeat = startHeartbeat(res);
   const stats = { t0: Date.now(), ttft: 0, usage: null };
+  let outcome = 'ok';
+  let errorMessage = '';
 
   const opts = {
     baseUrl, apiKey, model,
@@ -832,14 +768,29 @@ async function handleChat(req, res) {
       usage: stats.usage,
       cost: estimateCost(p.id, model, stats.usage),
       cache: stats.cache || null,
+      // 因 max_tokens 被截断：前端据此提示“回答未完成，可继续”
+      truncated: !!stats.truncated,
     });
   } catch (err) {
+    outcome = controller.signal.aborted ? 'stopped' : 'error';
+    errorMessage = friendlyError(err);
     const message = controller.signal.aborted
       ? '已停止生成'
-      : friendlyError(err);
+      : errorMessage;
     sseSend(res, { type: 'error', message });
   } finally {
     finished = true;
+    stopHeartbeat();
+    logChat({
+      provider: p.id,
+      model,
+      ms: Date.now() - stats.t0,
+      status: outcome,
+      inputTokens: stats.usage && stats.usage.input,
+      outputTokens: stats.usage && stats.usage.output,
+      truncated: !!stats.truncated,
+      error: errorMessage || undefined,
+    });
     try { res.end(); } catch { /* noop */ }
   }
 }
@@ -903,7 +854,8 @@ async function handleRag(req, res) {
   const baseUrl = normBase(body.baseUrl || d.baseUrl);
   const token = String(body.token || d.token || '').trim();
   const query = String(body.query || '').trim();
-  const badBase = checkBaseUrl(baseUrl);
+  // 资料库本来就是本机/内网服务，这里允许私有地址
+  const badBase = checkBaseUrl(baseUrl, { allowLocal: true });
   if (badBase) return json(res, 400, { error: badBase });
   if (!query) return json(res, 400, { error: '检索词为空' });
   if (!token) {
@@ -960,7 +912,7 @@ function sendProviders(res) {
 /* ------------------------------------------------------------------ */
 /* 静态资源                                                             */
 /* ------------------------------------------------------------------ */
-function serveStatic(res, pathname) {
+function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? '/index.html' : pathname;
   let file;
   try {
@@ -972,11 +924,17 @@ function serveStatic(res, pathname) {
   if (relInside.startsWith('..') || path.isAbsolute(relInside)) return notFound(res);
   fs.readFile(file, (err, data) => {
     if (err) return notFound(res);
+    let body = data;
+    // 首页把本次启动的随机 token 注入 meta，前端所有 /api 调用都带上它
+    if (path.basename(file) === 'index.html') {
+      body = Buffer.from(data.toString('utf8').replace(/__API_TOKEN__/g, API_TOKEN), 'utf8');
+    }
     res.writeHead(200, {
       'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
     });
-    res.end(data);
+    if (req.method === 'HEAD') return res.end();
+    res.end(body);
   });
 }
 
@@ -993,9 +951,23 @@ const server = http.createServer(async (req, res) => {
   } catch { /* noop */ }
 
   try {
+    // 健康检查：给脚本 / 监控用，不暴露任何配置
+    if (pathname === '/healthz' && req.method === 'GET') {
+      return json(res, 200, {
+        ok: true,
+        version: VERSION,
+        node: process.version,
+        uptimeSec: Math.round(process.uptime()),
+        auth: !AUTH_DISABLED,
+      });
+    }
     // 挡住其它网页（含被诱导打开的第三方页面）借用本地服务转发请求
-    if (pathname.startsWith('/api/') && !originAllowed(req)) {
+    if (pathname.startsWith('/api/') && !originAllowed(req, ALLOWED_ORIGINS)) {
       return json(res, 403, { error: '来源不被允许：只接受本机工作台页面调用' });
+    }
+    // 本地 token：只有拿到首页注入的 token 才能调接口，挡住本机其它程序直接白嫖
+    if (pathname.startsWith('/api/') && !AUTH_DISABLED && !tokenEqual(req.headers['x-workbench-token'], API_TOKEN)) {
+      return json(res, 401, { error: '缺少或错误的本地访问令牌，请刷新工作台页面' });
     }
     if (pathname === '/api/providers' && req.method === 'GET') return sendProviders(res);
     if (pathname === '/api/chat' && req.method === 'POST') return await handleChat(req, res);
@@ -1008,7 +980,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(405);
       return res.end();
     }
-    return serveStatic(res, pathname);
+    return serveStatic(req, res, pathname);
   } catch (e) {
     if (!res.headersSent) json(res, 500, { error: friendlyError(e) });
     else { try { res.end(); } catch { /* noop */ } }
@@ -1021,6 +993,21 @@ server.listen(PORT, HOST, () => {
   console.log('  │   多模型 AI 工作台已启动                 │');
   console.log('  ╰──────────────────────────────────────────╯');
   console.log(`  地址:  http://localhost:${PORT}`);
+  console.log(`  版本:  ${VERSION}    本地鉴权: ${AUTH_DISABLED ? '已关闭' : '已开启'}`);
   console.log('');
   console.log('  按 Ctrl+C 停止服务');
 });
+
+// 优雅退出：先停止接新连接，再给在途请求 5 秒收尾（避免正在生成的回答被硬切断）
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n  收到 ${signal}，正在停止服务…`);
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+module.exports = server;
