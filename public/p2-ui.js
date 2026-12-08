@@ -3,17 +3,21 @@
  * 2) 双击侧栏对话改名（写回 localStorage 后刷新页面生效）
  * 3) 请求统计条：耗时、首字延迟、tokens、估算费用、缓存命中、工具调用
  * 4) 图片附件：选择、压缩、预览、随最后一条用户消息发送
+ * 5) 资料库检索（RAG）：把本机文件管理系统的命中片段追加进提问
  * 与 app.js 共享同一份数据，app.js 升级或回滚都不影响这里的逻辑。
  */
 (function () {
   'use strict';
 
   var LS_CONVS = 'aw.convs.v1';
+  var RAG_LS = 'aw.rag.v1';
   var MAX_CONVS = 200;
   var MAX_IMAGES = 4;
   var totalCost = 0;
   var totalCalls = 0;
   var pendingImages = [];
+  var ragOn = false;
+  var lastRag = 0;
 
   /* ---------------- 纯函数（可被测试调用） ---------------- */
 
@@ -103,6 +107,7 @@
       '.p2-img-btn{width:34px;height:34px;border-radius:9px;border:1px solid #2a3147;background:transparent;',
       'color:#aab3c9;cursor:pointer;font-size:15px;line-height:1;flex:0 0 auto;margin-right:6px;font-family:inherit}',
       '.p2-img-btn:hover{border-color:#5b6cff;color:#fff}',
+      '.p2-img-btn.on{border-color:#5b6cff;color:#fff;background:rgba(91,108,255,.14)}',
       '.p2-img-strip{display:none;gap:8px;flex-wrap:wrap;margin-bottom:8px}',
       '.p2-img-strip.on{display:flex}',
       '.p2-thumb{position:relative;width:56px;height:56px;border-radius:8px;overflow:hidden;border:1px solid #2a3147}',
@@ -207,6 +212,7 @@
       parts.push('缓存命中 ' + fmtNum(s.cache.read) + ' tok');
     }
     if (s.tools && s.tools.length) parts.push('工具 ' + s.tools.join('、'));
+    if (lastRag) parts.push('资料 ' + lastRag + ' 段');
     var line = '上次请求：' + parts.join(' · ');
     var acc = totalCalls ? ' <span class="p2-acc">｜ 本页累计 ' + totalCalls + ' 次 ≈ ' + fmtCost(totalCost) + '</span>' : '';
     box.innerHTML = line + acc;
@@ -268,20 +274,107 @@
     var wrapped = function (input, init) {
       var url = typeof input === 'string' ? input : (input && input.url) || '';
       if (url.indexOf('/api/chat') < 0) return orig.apply(this, arguments);
-      var finalInit = init;
-      var injected = '';
-      if (pendingImages.length && init && typeof init.body === 'string') {
-        injected = injectImages(init.body, pendingImages);
-        if (injected !== init.body) {
-          finalInit = Object.assign({}, init, { body: injected });
-          clearPending();
-        }
-      }
-      var p = orig.call(this, input, finalInit);
-      return p.then(function (resp) { track(resp); return resp; });
+      var self = this;
+      return prepareBody(init).then(function (finalInit) {
+        var p = orig.call(self, input, finalInit);
+        return p.then(function (resp) { track(resp); return resp; });
+      });
     };
     wrapped.__p2wrapped = true;
     window.fetch = wrapped;
+  }
+
+  // 先按需检索资料库（RAG），再拼图片：RAG 是往文本里加料，图片是追加片段
+  function prepareBody(init) {
+    if (!init || typeof init.body !== 'string') return Promise.resolve(init);
+    var raw = init.body;
+    var chain = Promise.resolve(raw);
+    if (ragOn) {
+      var q = lastUserText(raw);
+      if (q) {
+        chain = fetchRag(q).then(function (resp) {
+          if (resp && resp.ok && resp.text) {
+            lastRag = resp.hits ? resp.hits.length : 0;
+            return injectRag(raw, resp.text);
+          }
+          if (resp && resp.error) notice('资料库检索没成功：' + resp.error);
+          return raw;
+        });
+      }
+    }
+    return chain.then(function (body) {
+      var finalInit = Object.assign({}, init, { body: body });
+      if (!pendingImages.length) return finalInit;
+      var injected = injectImages(body, pendingImages);
+      if (injected !== body) {
+        finalInit.body = injected;
+        clearPending();
+      }
+      return finalInit;
+    });
+  }
+
+  function lastUserText(rawBody) {
+    var data;
+    try { data = JSON.parse(rawBody); } catch (e) { return ''; }
+    var msgs = data && data.messages;
+    if (!Array.isArray(msgs)) return '';
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      var m = msgs[i];
+      if (!m || m.role !== 'user') continue;
+      if (typeof m.content === 'string') return m.content.trim();
+      if (Array.isArray(m.content)) {
+        return m.content.map(function (p) {
+          return (p && typeof p.text === 'string') ? p.text : '';
+        }).join(' ').trim();
+      }
+      return '';
+    }
+    return '';
+  }
+
+  // 把检索片段追加到最后一条用户消息，让模型结合本机资料回答
+  function injectRag(rawBody, contextText) {
+    var data;
+    try { data = JSON.parse(rawBody); } catch (e) { return rawBody; }
+    var msgs = data && data.messages;
+    if (!Array.isArray(msgs) || !contextText) return rawBody;
+    var last = -1;
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i] && msgs[i].role === 'user') { last = i; break; }
+    }
+    if (last < 0) return rawBody;
+    var m = msgs[last];
+    var suffix = '\n\n【本机资料库检索结果】请优先参考以下片段；与问题无关可忽略，引用时注明文件名。\n' + contextText;
+    if (Array.isArray(m.content)) {
+      var parts = [];
+      var placed = false;
+      m.content.forEach(function (p) {
+        if (!placed && p && typeof p.text === 'string') {
+          parts.push({ type: 'text', text: p.text + suffix });
+          placed = true;
+        } else {
+          parts.push(p);
+        }
+      });
+      if (!placed) parts.unshift({ type: 'text', text: suffix.trim() });
+      msgs[last] = { role: 'user', content: parts };
+    } else {
+      var baseText = typeof m.content === 'string' ? m.content : '';
+      msgs[last] = { role: 'user', content: baseText + suffix };
+    }
+    data.messages = msgs;
+    return JSON.stringify(data);
+  }
+
+  function fetchRag(query) {
+    return fetch('/api/rag', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: query }),
+    }).then(function (r) { return r.json(); }).catch(function () {
+      return { ok: false, error: '本机服务没响应' };
+    });
   }
 
   // 把图片拼进最后一条用户消息：文本保留，追加 image_url 片段（OpenAI 通用格式）
@@ -447,6 +540,31 @@
     });
   }
 
+  function buildRagToggle() {
+    var inner = document.querySelector('.composer-inner');
+    if (!inner || document.getElementById('p2-rag-btn')) return;
+    try { ragOn = localStorage.getItem(RAG_LS) === '1'; } catch (e) { ragOn = false; }
+    var btn = document.createElement('button');
+    btn.id = 'p2-rag-btn';
+    btn.type = 'button';
+    btn.className = 'p2-img-btn' + (ragOn ? ' on' : '');
+    btn.title = '检索本机资料库（文件管理系统），把相关片段引用到回答里';
+    btn.textContent = '📚';
+    var imgBtn = document.getElementById('p2-img-btn');
+    if (imgBtn && imgBtn.parentNode === inner) inner.insertBefore(btn, imgBtn);
+    else inner.insertBefore(btn, inner.firstChild);
+    btn.addEventListener('click', function () {
+      ragOn = !ragOn;
+      try { localStorage.setItem(RAG_LS, ragOn ? '1' : '0'); } catch (e) { /* ignore */ }
+      btn.className = 'p2-img-btn' + (ragOn ? ' on' : '');
+      if (!ragOn) { notice('已关闭资料库检索'); return; }
+      fetch('/api/rag/status').then(function (r) { return r.json(); }).then(function (st) {
+        if (!st || !st.ok) notice('资料库还没配置：在 config.json 里填 rag 的 baseUrl 与 token');
+        else notice('已开启资料库检索（' + st.baseUrl + '）');
+      }).catch(function () { notice('已开启，但状态没查成'); });
+    });
+  }
+
   /* ---------------- 启动 ---------------- */
 
   function boot() {
@@ -456,11 +574,15 @@
     wrapFetch();
     bindRename();
     buildImagePicker();
+    buildRagToggle();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();
 
   // 供测试使用（正常使用不会碰到）
-  window.__p2 = { mergeConvs: mergeConvs, parseSSE: parseSSE, fmtCost: fmtCost, fmtMs: fmtMs, injectImages: injectImages };
+  window.__p2 = {
+    mergeConvs: mergeConvs, parseSSE: parseSSE, fmtCost: fmtCost, fmtMs: fmtMs,
+    injectImages: injectImages, injectRag: injectRag, lastUserText: lastUserText,
+  };
 })();
