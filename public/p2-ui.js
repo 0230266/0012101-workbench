@@ -4,6 +4,7 @@
  * 3) 请求统计条：耗时、首字延迟、tokens、估算费用、缓存命中、工具调用
  * 4) 图片附件：选择、压缩、预览、随最后一条用户消息发送
  * 5) 资料库检索（RAG）：把本机文件管理系统的命中片段追加进提问
+ * 6) 编辑后重发：改某条用户提问，丢弃其后的回答，刷新并自动重发
  * 与 app.js 共享同一份数据，app.js 升级或回滚都不影响这里的逻辑。
  */
 (function () {
@@ -11,6 +12,7 @@
 
   var LS_CONVS = 'aw.convs.v1';
   var RAG_LS = 'aw.rag.v1';
+  var EDIT_LS = 'aw.editresend.v1';
   var MAX_CONVS = 200;
   var MAX_IMAGES = 4;
   var totalCost = 0;
@@ -76,6 +78,58 @@
     return ms < 1000 ? Math.round(ms) + 'ms' : (ms / 1000).toFixed(1) + 's';
   }
 
+  // 消息内容既可能是字符串，也可能是片段数组
+  function textOf(content) {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content.map(function (p) {
+      return (p && typeof p.text === 'string') ? p.text : '';
+    }).join(' ').trim();
+  }
+
+  // 在对话列表里按消息 mid 找到所属对话与下标
+  function findMessage(list, mid) {
+    for (var i = 0; i < list.length; i++) {
+      var conv = list[i];
+      if (!conv || !Array.isArray(conv.messages)) continue;
+      for (var k = 0; k < conv.messages.length; k++) {
+        if (conv.messages[k] && conv.messages[k].mid === mid) {
+          return { conv: conv, index: k };
+        }
+      }
+    }
+    return null;
+  }
+
+  // 改一条用户提问并丢掉它之后的回答：返回新文本，失败时说明原因
+  function truncateForEdit(list, mid, text) {
+    var found = findMessage(list, mid);
+    if (!found) return { ok: false, reason: '没找到这条消息（可能已被删除）' };
+    var conv = found.conv;
+    var msg = conv.messages[found.index];
+    if (msg.role !== 'user') return { ok: false, reason: '只有你的提问能编辑' };
+    var next = String(text == null ? '' : text).trim();
+    if (!next) return { ok: false, reason: '内容不能为空' };
+    if (Array.isArray(msg.content)) {
+      var parts = msg.content.slice();
+      var placed = false;
+      for (var p = 0; p < parts.length; p++) {
+        if (!placed && parts[p] && typeof parts[p].text === 'string') {
+          parts[p] = { type: 'text', text: next };
+          placed = true;
+        }
+      }
+      if (!placed) parts.unshift({ type: 'text', text: next });
+      msg.content = parts;
+    } else {
+      msg.content = next;
+    }
+    // 该问题之后的回答全部作废，避免模型参考到旧的结论
+    conv.messages = conv.messages.slice(0, found.index + 1);
+    conv.updatedAt = Date.now();
+    return { ok: true, text: next, dropped: conv.messages.length, conv: conv.id };
+  }
+
   /* ---------------- 存储读写 ---------------- */
 
   function readConvs() {
@@ -114,7 +168,10 @@
       '.p2-thumb img{width:100%;height:100%;object-fit:cover;display:block}',
       '.p2-thumb button{position:absolute;right:0;top:0;width:18px;height:18px;border:0;padding:0;',
       'background:rgba(0,0,0,.65);color:#fff;font-size:12px;line-height:18px;cursor:pointer;border-radius:0 0 0 8px}',
-      '.p2-hint{font-size:11px;color:#6d78a0;margin:4px 0 0}'
+      '.p2-hint{font-size:11px;color:#6d78a0;margin:4px 0 0}',
+      '.p2-edit{float:right;margin:-3px 0 0 10px;padding:0 4px;background:transparent;border:0;',
+      'color:#8a93ad;font-size:12px;line-height:1.4;cursor:pointer;opacity:.55;font-family:inherit}',
+      '.p2-edit:hover{color:#fff;opacity:1}'
     ].join('');
     document.head.appendChild(s);
   }
@@ -431,6 +488,104 @@
     });
   }
 
+  /* ---------------- 编辑后重发 ---------------- */
+
+  function attachEditButton() {
+    var chat = document.getElementById('chat');
+    if (!chat) return;
+    var nodes = chat.querySelectorAll('.msg-user');
+    if (!nodes.length) return;
+    var list = readConvs();
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (!node.dataset.mid) continue;
+      var bubble = node.querySelector('.bubble');
+      if (!bubble) continue;
+      var found = findMessage(list, node.dataset.mid);
+      // app.js 只认字符串内容，带图提问回放时会变成 [object Object]，这里补回正常文案
+      if (found && Array.isArray(found.conv.messages[found.index].content)) {
+        var parts = found.conv.messages[found.index].content;
+        var text = textOf(parts);
+        var pics = 0;
+        for (var k = 0; k < parts.length; k++) {
+          if (parts[k] && parts[k].type === 'image_url') pics++;
+        }
+        var label = text + (pics ? (text ? '\n' : '') + '（附图 ' + pics + ' 张）' : '');
+        if (label && bubble.textContent.indexOf('object Object') >= 0) bubble.textContent = label;
+      }
+      if (bubble.querySelector('.p2-edit')) continue;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'p2-edit';
+      btn.title = '编辑这条提问并重新发送';
+      btn.textContent = '✎';
+      bubble.appendChild(btn);
+    }
+  }
+
+  function bindEdit() {
+    var chat = document.getElementById('chat');
+    if (!chat) return;
+    // 消息是每次渲染重建的，用观察器补按钮，避免轮询
+    try {
+      var mo = new MutationObserver(function () { attachEditButton(); });
+      mo.observe(chat, { childList: true, subtree: true });
+    } catch (e) { /* 老浏览器忽略 */ }
+    attachEditButton();
+
+    chat.addEventListener('click', function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest('.p2-edit') : null;
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var node = btn.closest('.msg');
+      if (!node || !node.dataset.mid) return;
+      var list = readConvs();
+      var found = findMessage(list, node.dataset.mid);
+      if (!found) { notice('没找到这条消息'); return; }
+      var old = textOf(found.conv.messages[found.index].content);
+      var next = window.prompt('修改后发送（这条之后的内容会被清掉）：', old);
+      if (next === null) return;
+      var res = truncateForEdit(list, node.dataset.mid, next);
+      if (!res.ok) { notice(res.reason); return; }
+      try {
+        writeConvs(list);
+      } catch (err) {
+        notice('本地空间不足，修改没保存成功');
+        return;
+      }
+      try { sessionStorage.setItem(EDIT_LS, JSON.stringify({ text: res.text, at: Date.now() })); } catch (err) { /* ignore */ }
+      notice('已修改，正在重新发送…');
+      setTimeout(function () { location.reload(); }, 400);
+    });
+  }
+
+  // 刷新后接着把改好的内容自动发出去
+  function resumeEditResend() {
+    var raw = null;
+    try { raw = sessionStorage.getItem(EDIT_LS); } catch (e) { return; }
+    if (!raw) return;
+    var job;
+    try { job = JSON.parse(raw); } catch (e) { job = null; }
+    var text = job && typeof job.text === 'string' ? job.text : '';
+    var tries = 0;
+    function fire() {
+      var input = document.getElementById('input');
+      var btn = document.getElementById('btn-send');
+      var ready = document.querySelector('.conv-item');
+      if (!input || !btn || !ready) {
+        if (++tries < 20) { setTimeout(fire, 200); return; }
+        return;
+      }
+      try { sessionStorage.removeItem(EDIT_LS); } catch (e) { /* ignore */ }
+      if (!text) return;
+      input.value = text;
+      try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) { /* ignore */ }
+      setTimeout(function () { btn.click(); }, 150);
+    }
+    setTimeout(fire, 300);
+  }
+
   /* ---------------- 图片附件 ---------------- */
 
   function renderStrip() {
@@ -573,8 +728,10 @@
     buildStats();
     wrapFetch();
     bindRename();
+    bindEdit();
     buildImagePicker();
     buildRagToggle();
+    resumeEditResend();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
@@ -584,5 +741,6 @@
   window.__p2 = {
     mergeConvs: mergeConvs, parseSSE: parseSSE, fmtCost: fmtCost, fmtMs: fmtMs,
     injectImages: injectImages, injectRag: injectRag, lastUserText: lastUserText,
+    truncateForEdit: truncateForEdit, textOf: textOf, findMessage: findMessage,
   };
 })();
