@@ -17,7 +17,7 @@ const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 180000);
 // 上下文预算（字符）：对话很长时只发送最近的部分，避免越聊越贵、甚至超出模型上限
 const CONTEXT_CHARS = Number(process.env.CONTEXT_CHARS || 60000);
 // 只接受本机页面发起的跨域请求，挡住其它网页借用本地服务
-const ALLOWED_ORIGINS = new Set([$Hhttp://127.0.0.1:$D{PORT}$H, $Hhttp://localhost:$D{PORT}$H]);
+const ALLOWED_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -292,7 +292,7 @@ function sseInit(res) {
 
 function sseSend(res, obj) {
   try {
-    res.write('data: ' + JSON.stringify(obj) + '$B n$B n');
+    res.write('data: ' + JSON.stringify(obj) + '\n\n');
   } catch {
     /* client gone */
   }
@@ -321,8 +321,8 @@ async function consumeSSE(resp, onObj, signal) {
     for await (const chunk of resp.body) {
       buf += decoder.decode(chunk, { stream: true });
       let idx;
-      while ((idx = buf.indexOf('$B n')) >= 0) {
-        const line = buf.slice(0, idx).replace(/$B r$D/, '');
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
         buf = buf.slice(idx + 1);
         if (!line || line.startsWith(':') || !line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
@@ -380,7 +380,7 @@ function cleanMessages(messages) {
 
 // 从多模态片段里抽出 data URL 的 mime 与 base64 内容
 function splitDataUrl(url) {
-  const m = /^data:([^;,]+);base64,(.*)$D/.exec(String(url || ''));
+  const m = /^data:([^;,]+);base64,(.*)$/.exec(String(url || ''));
   return m ? { mime: m[1], data: m[2] } : null;
 }
 
@@ -568,7 +568,7 @@ async function streamOpenAI(opts, res, stats, signal) {
   }
 
   if (!resp.ok) {
-    throw new Error(extractError(await resp.text().catch(() => '')) || $HHTTP $D{resp.status}$H);
+    throw new Error(extractError(await resp.text().catch(() => '')) || `HTTP ${resp.status}`);
   }
 
   await consumeSSE(resp, (obj) => {
@@ -632,7 +632,7 @@ async function streamAnthropic(opts, res, stats, signal) {
     signal,
     body: JSON.stringify(payload),
   });
-  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || $HHTTP $D{resp.status}$H);
+  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || `HTTP ${resp.status}`);
 
   await consumeSSE(resp, (ev) => {
     if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
@@ -695,7 +695,7 @@ async function streamGemini(opts, res, stats, signal) {
     signal,
     body: JSON.stringify(payload),
   });
-  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || $HHTTP $D{resp.status}$H);
+  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || `HTTP ${resp.status}`);
 
   await consumeSSE(resp, (obj) => {
     if (obj.error) throw new Error(extractError(JSON.stringify(obj)));
@@ -754,7 +754,7 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
 
   const resp = await fetchUpstream(url, { headers });
   const text = await resp.text().catch(() => '');
-  if (!resp.ok) throw new Error(extractError(text) || $HHTTP $D{resp.status}$H);
+  if (!resp.ok) throw new Error(extractError(text) || `HTTP ${resp.status}`);
 
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('返回内容不是合法 JSON'); }
@@ -791,7 +791,7 @@ async function handleChat(req, res) {
   const badBase = checkBaseUrl(baseUrl);
   if (badBase) return json(res, 400, { error: badBase });
   if (!apiKey && !p.allowEmptyKey) {
-    return json(res, 400, { error: $H请先在「服务商与密钥」里填写 $D{p.name} 的 API Key$H });
+    return json(res, 400, { error: `请先在「服务商与密钥」里填写 ${p.name} 的 API Key` });
   }
 
   const controller = new AbortController();
@@ -957,7 +957,7 @@ server.listen(PORT, HOST, () => {
   console.log('  ╭──────────────────────────────────────────╮');
   console.log('  │   多模型 AI 工作台已启动                 │');
   console.log('  ╰──────────────────────────────────────────╯');
-  console.log($H  地址:  http://localhost:$D{PORT}$H);
+  console.log(`  地址:  http://localhost:${PORT}`);
   console.log('');
   console.log('  按 Ctrl+C 停止服务');
 });
