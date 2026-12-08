@@ -12,11 +12,12 @@ test('Base URL 不接受账号密码', () => {
   assert.match(checkBaseUrl('https://user:pass@api.openai.com/v1'), /账号密码/);
 });
 
-test('默认拦截本机与内网地址', () => {
-  assert.match(checkBaseUrl('http://localhost:11434/v1'), /本机或内网/);
-  assert.match(checkBaseUrl('http://192.168.1.10:8080/v1'), /本机或内网/);
-  assert.match(checkBaseUrl('http://10.0.0.5/v1'), /本机或内网/);
-  assert.match(checkBaseUrl('http://172.20.0.3/v1'), /本机或内网/);
+test('默认拦截内网地址，本机回环放行（本地中转 / Ollama 常用）', () => {
+  assert.strictEqual(checkBaseUrl('http://localhost:11434/v1'), '');
+  assert.strictEqual(checkBaseUrl('http://127.0.0.1:3000/v1'), '');
+  assert.match(checkBaseUrl('http://192.168.1.10:8080/v1'), /内网/);
+  assert.match(checkBaseUrl('http://10.0.0.5/v1'), /内网/);
+  assert.match(checkBaseUrl('http://172.20.0.3/v1'), /内网/);
 });
 
 test('Ollama / 自定义场景可放行本机', () => {
