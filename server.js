@@ -1,7 +1,7 @@
 'use strict';
 /**
  * 多模型 AI 工作台 · 本地服务
- * 纯 Node.js 实现，无第三方依赖（需 Node 18+，推荐 20+）
+ * 纯 Node.js 实现，无第三方依赖（需 Node 20+）
  * 支持 OpenAI 兼容 / Anthropic / Google Gemini 三类接口，流式输出
  */
 const http = require('http');
@@ -14,6 +14,8 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 // 单次上游请求的最长等待时间；超时后中断并提示，避免连接一直挂着
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 180000);
+// 上下文预算（字符）：对话很长时只发送最近的部分，避免越聊越贵、甚至超出模型上限
+const CONTEXT_CHARS = Number(process.env.CONTEXT_CHARS || 60000);
 // 只接受本机页面发起的跨域请求，挡住其它网页借用本地服务
 const ALLOWED_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
 
@@ -322,6 +324,23 @@ function cleanMessages(messages) {
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
+// 上下文预算：按字符从最旧的消息往前丢，system 单独传不占预算；最后一条始终保留
+function trimForContext(messages, budget = CONTEXT_CHARS) {
+  const list = cleanMessages(messages);
+  if (!list.length) return list;
+  let total = 0;
+  let cut = list.length;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (total + list[i].content.length > budget && cut < list.length) break;
+    total += list[i].content.length;
+    cut = i;
+  }
+  const kept = list.slice(cut);
+  // 截断后开头若是 assistant，丢掉，免得有的上游对首条角色挑剔
+  while (kept.length > 1 && kept[0].role !== 'user') kept.shift();
+  return kept;
+}
+
 function toAnthropicMessages(messages) {
   const out = [];
   for (const m of cleanMessages(messages)) {
@@ -593,7 +612,7 @@ async function handleChat(req, res) {
 
   const opts = {
     baseUrl, apiKey, model,
-    messages: body.messages,
+    messages: trimForContext(body.messages),
     temperature: body.temperature,
     maxTokens: body.maxTokens,
     system: body.system,
