@@ -2,5 +2,10 @@
   "providers": {
     "deepseek": { "apiKey": "sk-你的-deepseek-key" },
     "openai": { "apiKey": "sk-你的-openai-key", "baseUrl": "https://api.openai.com/v1" }
+  },
+  "rag": {
+    "baseUrl": "http://127.0.0.1:8765",
+    "token": "本机文件管理系统登录后拿到的令牌",
+    "limit": 5
   }
 }
