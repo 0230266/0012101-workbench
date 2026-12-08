@@ -20,20 +20,53 @@ jobs:
           node-version: ${{ matrix.node }}
 
       - name: 语法检查
-        run: |
-          node --check server.js
-          node --check public/app.js
-          node --check public/storage-guard.js
+        run: npm run check
+
+      - name: 单元测试
+        run: npm test
 
       - name: 启动冒烟测试
         run: |
-          PORT=8899 node server.js &
+          # CI 里关闭本地 token，方便直接用 curl 验证接口
+          WORKBENCH_AUTH=off PORT=8899 node server.js &
           ok=0
           for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8899/api/providers -o /tmp/providers.json; then ok=1; break; fi
+            code=$(curl -s -o /tmp/providers.json -w '%{http_code}' http://127.0.0.1:8899/api/providers || true)
+            if [ "$code" = "200" ] || [ "$code" = "401" ]; then ok=1; break; fi
             sleep 1
           done
           if [ "$ok" != "1" ]; then echo "服务未在 30 秒内就绪"; exit 1; fi
           node -e "const j=require('/tmp/providers.json'); if(!Array.isArray(j.providers)||j.providers.length===0){console.error('providers 为空');process.exit(1)} console.log('providers:',j.providers.map(p=>p.id).join(','))"
-          curl -sf http://127.0.0.1:8899/ | grep -q 'storage-guard.js'
-          echo "首页已正确加载 storage-guard"
+
+          # 健康检查：老版本尚未提供时只提示，不作为失败条件
+          if curl -sf http://127.0.0.1:8899/healthz -o /tmp/health.json; then
+            node -e "const j=require('/tmp/health.json'); if(!j.ok||!j.version){console.error('healthz 异常');process.exit(1)} console.log('healthz:',JSON.stringify(j))"
+          else
+            echo "healthz 尚未提供（中间提交，跳过）"
+          fi
+
+          curl -sf http://127.0.0.1:8899/ -o /tmp/index.html
+          grep -q 'storage-guard.js' /tmp/index.html
+          grep -q 'api-token' /tmp/index.html
+          if curl -sf http://127.0.0.1:8899/healthz -o /dev/null; then
+            ! grep -q '__API_TOKEN__' /tmp/index.html || { echo "首页 token 占位符未被替换"; exit 1; }
+            echo "首页已正确注入 token 并加载 storage-guard"
+          else
+            echo "首页 meta 已就位（服务端注入待启用）"
+          fi
+
+      - name: 鉴权冒烟（服务端已支持时强制执行）
+        run: |
+          PORT=8898 node server.js &
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8898/api/providers || true)
+            if [ "$code" = "200" ] || [ "$code" = "401" ]; then break; fi
+            sleep 1
+          done
+          if curl -sf http://127.0.0.1:8898/healthz | grep -q '"auth":true'; then
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8898/api/providers)
+            if [ "$code" != "401" ]; then echo "未带 token 应为 401，实际 $code"; exit 1; fi
+            echo "未带 token 已正确拒绝"
+          else
+            echo "当前版本尚未启用本地 token（中间提交，跳过鉴权断言）"
+          fi
