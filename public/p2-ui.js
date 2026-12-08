@@ -2,6 +2,7 @@
  * 1) 全量导出 / 导入对话（JSON，按 id 去重，保留较新的版本）
  * 2) 双击侧栏对话改名（写回 localStorage 后刷新页面生效）
  * 3) 请求统计条：耗时、首字延迟、tokens、估算费用、缓存命中、工具调用
+ * 4) 图片附件：选择、压缩、预览、随最后一条用户消息发送
  * 与 app.js 共享同一份数据，app.js 升级或回滚都不影响这里的逻辑。
  */
 (function () {
@@ -9,8 +10,10 @@
 
   var LS_CONVS = 'aw.convs.v1';
   var MAX_CONVS = 200;
+  var MAX_IMAGES = 4;
   var totalCost = 0;
   var totalCalls = 0;
+  var pendingImages = [];
 
   /* ---------------- 纯函数（可被测试调用） ---------------- */
 
@@ -96,7 +99,17 @@
       '.p2-io button:hover{border-color:#5b6cff;color:#fff}',
       '.p2-stats{margin-top:6px;font-size:11.5px;line-height:1.6;color:#7b849c;display:none}',
       '.p2-stats b{color:#aab3c9;font-weight:600}',
-      '.p2-stats .p2-acc{color:#6d78a0}'
+      '.p2-stats .p2-acc{color:#6d78a0}',
+      '.p2-img-btn{width:34px;height:34px;border-radius:9px;border:1px solid #2a3147;background:transparent;',
+      'color:#aab3c9;cursor:pointer;font-size:15px;line-height:1;flex:0 0 auto;margin-right:6px;font-family:inherit}',
+      '.p2-img-btn:hover{border-color:#5b6cff;color:#fff}',
+      '.p2-img-strip{display:none;gap:8px;flex-wrap:wrap;margin-bottom:8px}',
+      '.p2-img-strip.on{display:flex}',
+      '.p2-thumb{position:relative;width:56px;height:56px;border-radius:8px;overflow:hidden;border:1px solid #2a3147}',
+      '.p2-thumb img{width:100%;height:100%;object-fit:cover;display:block}',
+      '.p2-thumb button{position:absolute;right:0;top:0;width:18px;height:18px;border:0;padding:0;',
+      'background:rgba(0,0,0,.65);color:#fff;font-size:12px;line-height:18px;cursor:pointer;border-radius:0 0 0 8px}',
+      '.p2-hint{font-size:11px;color:#6d78a0;margin:4px 0 0}'
     ].join('');
     document.head.appendChild(s);
   }
@@ -254,12 +267,44 @@
     var orig = window.fetch;
     var wrapped = function (input, init) {
       var url = typeof input === 'string' ? input : (input && input.url) || '';
-      var p = orig.apply(this, arguments);
-      if (url.indexOf('/api/chat') < 0) return p;
+      if (url.indexOf('/api/chat') < 0) return orig.apply(this, arguments);
+      var finalInit = init;
+      var injected = '';
+      if (pendingImages.length && init && typeof init.body === 'string') {
+        injected = injectImages(init.body, pendingImages);
+        if (injected !== init.body) {
+          finalInit = Object.assign({}, init, { body: injected });
+          clearPending();
+        }
+      }
+      var p = orig.call(this, input, finalInit);
       return p.then(function (resp) { track(resp); return resp; });
     };
     wrapped.__p2wrapped = true;
     window.fetch = wrapped;
+  }
+
+  // 把图片拼进最后一条用户消息：文本保留，追加 image_url 片段（OpenAI 通用格式）
+  function injectImages(rawBody, images) {
+    var data;
+    try { data = JSON.parse(rawBody); } catch (e) { return rawBody; }
+    var msgs = data && data.messages;
+    if (!Array.isArray(msgs) || !images || !images.length) return rawBody;
+    var last = -1;
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i] && msgs[i].role === 'user') { last = i; break; }
+    }
+    if (last < 0) return rawBody;
+    var m = msgs[last];
+    var parts = Array.isArray(m.content)
+      ? m.content.slice()
+      : [{ type: 'text', text: typeof m.content === 'string' ? m.content : '' }];
+    for (var k = 0; k < images.length; k++) {
+      parts.push({ type: 'image_url', image_url: { url: images[k].dataUrl } });
+    }
+    msgs[last] = { role: 'user', content: parts };
+    data.messages = msgs;
+    return JSON.stringify(data);
   }
 
   /* ---------------- 对话改名 ---------------- */
@@ -293,6 +338,115 @@
     });
   }
 
+  /* ---------------- 图片附件 ---------------- */
+
+  function renderStrip() {
+    var strip = document.getElementById('p2-img-strip');
+    if (!strip) return;
+    strip.innerHTML = '';
+    pendingImages.forEach(function (img, i) {
+      var box = document.createElement('div');
+      box.className = 'p2-thumb';
+      var im = document.createElement('img');
+      im.src = img.dataUrl;
+      im.alt = '待发送图片';
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = '✕';
+      del.title = '移除这张图片';
+      del.addEventListener('click', function () {
+        pendingImages.splice(i, 1);
+        renderStrip();
+      });
+      box.appendChild(im);
+      box.appendChild(del);
+      strip.appendChild(box);
+    });
+    strip.className = 'p2-img-strip' + (pendingImages.length ? ' on' : '');
+  }
+
+  function clearPending() {
+    pendingImages = [];
+    renderStrip();
+  }
+
+  // 压到最长边 1280、JPEG 0.82：几 M 的原图通常落到几十到几百 KB，避免撑爆本地存储和请求体
+  function shrink(file, cb) {
+    var fr = new FileReader();
+    fr.onload = function () {
+      var img = new Image();
+      img.onload = function () {
+        var max = 1280;
+        var w = img.width || max;
+        var h = img.height || max;
+        if (w > max || h > max) {
+          var r = Math.min(max / w, max / h);
+          w = Math.round(w * r);
+          h = Math.round(h * r);
+        }
+        var cv = document.createElement('canvas');
+        cv.width = w;
+        cv.height = h;
+        var g = cv.getContext('2d');
+        if (!g) { cb(null); return; }
+        // PNG 保留透明背景，其余统一压成 JPEG
+        var outType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+        g.drawImage(img, 0, 0, w, h);
+        try { cb(cv.toDataURL(outType, 0.82)); } catch (e) { cb(null); }
+      };
+      img.onerror = function () { cb(null); };
+      img.src = String(fr.result);
+    };
+    fr.onerror = function () { cb(null); };
+    fr.readAsDataURL(file);
+  }
+
+  function buildImagePicker() {
+    var inner = document.querySelector('.composer-inner');
+    if (!inner || document.getElementById('p2-img-btn')) return;
+
+    var strip = document.createElement('div');
+    strip.id = 'p2-img-strip';
+    strip.className = 'p2-img-strip';
+    var composer = document.getElementById('composer');
+    if (composer) composer.insertBefore(strip, inner);
+
+    var btn = document.createElement('button');
+    btn.id = 'p2-img-btn';
+    btn.type = 'button';
+    btn.className = 'p2-img-btn';
+    btn.title = '添加图片（最多 4 张，会自动压缩）';
+    btn.textContent = '🖼';
+    inner.insertBefore(btn, inner.firstChild);
+
+    var file = document.createElement('input');
+    file.type = 'file';
+    file.accept = 'image/*';
+    file.multiple = true;
+    file.style.display = 'none';
+    inner.appendChild(file);
+
+    btn.addEventListener('click', function () { file.click(); });
+    file.addEventListener('change', function () {
+      var files = Array.prototype.slice.call(file.files || []);
+      file.value = '';
+      if (!files.length) return;
+      var room = MAX_IMAGES - pendingImages.length;
+      if (room <= 0) { notice('最多同时带 ' + MAX_IMAGES + ' 张图片'); return; }
+      var queue = files.slice(0, room);
+      if (files.length > room) notice('只取了前 ' + room + ' 张，最多 ' + MAX_IMAGES + ' 张');
+      queue.forEach(function (f) {
+        if (!/^image\//.test(f.type || '')) return;
+        shrink(f, function (dataUrl) {
+          if (!dataUrl) { notice('有一张图片读取失败，已跳过'); return; }
+          if (pendingImages.length >= MAX_IMAGES) return;
+          pendingImages.push({ dataUrl: dataUrl });
+          renderStrip();
+        });
+      });
+    });
+  }
+
   /* ---------------- 启动 ---------------- */
 
   function boot() {
@@ -301,11 +455,12 @@
     buildStats();
     wrapFetch();
     bindRename();
+    buildImagePicker();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();
 
   // 供测试使用（正常使用不会碰到）
-  window.__p2 = { mergeConvs: mergeConvs, parseSSE: parseSSE, fmtCost: fmtCost, fmtMs: fmtMs };
+  window.__p2 = { mergeConvs: mergeConvs, parseSSE: parseSSE, fmtCost: fmtCost, fmtMs: fmtMs, injectImages: injectImages };
 })();
