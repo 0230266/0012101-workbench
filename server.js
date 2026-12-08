@@ -121,7 +121,9 @@ function json(res, status, obj) {
 }
 
 function normBase(u) {
-  return String(u || '').trim().replace(/\\/+$/, '');
+  let s = String(u || '').trim();
+  while (s.endsWith('/')) s = s.slice(0, -1);
+  return s;
 }
 
 function readJson(req) {
@@ -459,7 +461,10 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
   } else if (Array.isArray(data.models)) {
     ids = data.models
       .filter((x) => !x.supportedGenerationMethods || x.supportedGenerationMethods.includes('generateContent'))
-      .map((x) => String(x.name || '').replace(/^models\\//, ''))
+      .map((x) => {
+        const nm = String(x.name || '');
+        return nm.startsWith('models/') ? nm.slice('models/'.length) : nm;
+      })
       .filter(Boolean);
   }
   return [...new Set(ids.map(String))];
