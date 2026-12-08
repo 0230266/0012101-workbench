@@ -129,9 +129,22 @@ node server.js
 - 服务默认只监听 `127.0.0.1`，并校验 `Origin`，只接受本机工作台页面调用。
 - 每次启动会生成随机本地 token，注入首页 `<meta name="api-token">`；所有 `/api` 请求需带 `x-workbench-token` 请求头，防止本机其它程序直接借用你的密钥。
 - 首页刷新后 token 会重新下发；如果看到「缺少或错误的本地访问令牌」，刷新页面即可。需要给脚本调用时，可设置 `WORKBENCH_TOKEN=xxx` 固定 token，或 `WORKBENCH_AUTH=off` 关闭鉴权（仅限本机可信环境）。
-- Base URL 只允许 http/https，禁止带账号密码；除 Ollama / 自定义网关外，一律拦截本机与内网地址，避免被当成 SSRF 跳板。
+- Base URL 只允许 http/https，禁止带账号密码；`127.0.0.1` / `localhost` 默认放行（本地中转、llama.cpp 这类自建网关常用），局域网与保留网段默认拦截，只有选 Ollama 或「自定义」才放行，避免被当成 SSRF 跳板。
 - 请求体默认上限 10MB，可用 `MAX_BODY_BYTES` 调整；上游长时间无输出时每 15 秒发一次 SSE 心跳，避免代理掐断连接。
 - 服务端密钥可放 `config.json`（已 gitignore），避免长期留在浏览器 localStorage。发现安全问题请按 `SECURITY.md` 的方式反馈。
+
+## 环境变量
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `PORT` | `8787` | 监听端口，被占用时可改 |
+| `HOST` | `127.0.0.1` | 监听地址，改成 `0.0.0.0` 才会对局域网开放 |
+| `WORKBENCH_AUTH` | 开启 | 设为 `off` 关闭本地 token 校验 |
+| `WORKBENCH_TOKEN` | 随机 | 固定本地令牌，方便脚本调用 |
+| `UPSTREAM_TIMEOUT_MS` | `180000` | 上游无响应超时 |
+| `CONTEXT_CHARS` | `60000` | 送模型的上下文预算（按字符，图片折算 2000） |
+| `MAX_BODY_BYTES` | `10MB` | 请求体上限 |
+| `WORKBENCH_LOG_DIR` | `logs/` | 用量日志目录 |
 
 ## 说明
 
@@ -139,4 +152,4 @@ node server.js
 - 对话记录存在浏览器 localStorage，清理浏览器数据会清空历史；重要对话请先导出 JSON 备份。
 - 端口被占用时，用 `PORT=8788 node server.js` 换一个端口。
 - 健康检查：`GET /healthz` 返回版本、运行时长与鉴权状态，可用于脚本或监控探活。
-- 跑测试：`npm test`（Node 20+ 自带 `node:test`，无需安装依赖）。
+- 跑测试：`npm test`（Node 20+ 自带 `node:test`，无需安装依赖）；`npm run check` 只做语法检查，改动代码后可以快速过一遍。
