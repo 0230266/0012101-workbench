@@ -22,7 +22,7 @@ function isPrivateHost(host) {
 /**
  * 校验 Base URL。
  * @param {string} base
- * @param {{allowLocal?: boolean}} [opts] allowLocal=true 时放行本机/内网（Ollama、自定义网关）
+ * @param {{allowLocal?: boolean}} [opts] allowLocal=true 时放行所有本机/内网地址（Ollama、局域网 GPU）
  * @returns {string} 空字符串表示通过，否则是给用户看的错误信息
  */
 function checkBaseUrl(base, opts = {}) {
@@ -39,8 +39,10 @@ function checkBaseUrl(base, opts = {}) {
   if (parsed.username || parsed.password) {
     return 'Base URL 不要带账号密码，密钥请填在 API Key 里';
   }
-  if (!opts.allowLocal && isPrivateHost(parsed.hostname)) {
-    return 'Base URL 不能指向本机或内网地址；如确需连接本地 Ollama / 自建网关，请选择对应服务商';
+  // 本机回环（127.0.0.1 / localhost）默认放行：本地中转、one-api、llama.cpp 这类自建网关都在本机，
+  // 只拦局域网 / 保留网段，避免把本地服务当成探测内网的跳板
+  if (!opts.allowLocal && isPrivateHost(parsed.hostname) && !isLoopbackHost(parsed.hostname)) {
+    return 'Base URL 不能指向内网地址；如确需连接局域网内的模型服务，请选择 Ollama 或「自定义」';
   }
   return '';
 }
