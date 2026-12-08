@@ -1,10 +1,10 @@
 # 多模型 AI 工作台
 
-> 0012101 的工作台 · <https://github.com/0230266/0012101-workbench>
+> 0012101 的工作台 · 仓库地址 <https://github.com/0230266/0012101-workbench>
 
-同一个界面里接入 OpenAI、Anthropic Claude、Google Gemini、DeepSeek、智谱 GLM、Kimi、通义千问、硅基流动、OpenRouter、Ollama 本地模型，以及任意 OpenAI 兼容接口。
+一个跑在本机的多模型对话工作台：同一个界面里接入 OpenAI、Anthropic Claude、Google Gemini、DeepSeek、智谱 GLM、Kimi、通义千问、硅基流动、OpenRouter、Ollama 本地模型，以及任意 OpenAI 兼容接口。
 
-纯 Node.js，**零第三方依赖**，不用 `npm install`；对话与密钥都留在本机。
+纯 Node.js 实现，**零第三方依赖**，不需要 `npm install`。
 
 ## 启动
 
@@ -14,160 +14,128 @@
 node server.js
 ```
 
-浏览器打开 <http://localhost:8787>。需要 Node.js **20 或更高**（见 `.nvmrc`）；默认只监听 `127.0.0.1`。
+浏览器打开 <http://localhost:8787>。
 
-首页会带上本次启动生成的本地访问令牌，页面里的请求自动携带。用脚本直接调接口时，要么带 `x-workbench-token` 头（从首页 `<meta name="api-token">` 里取），要么以 `WORKBENCH_AUTH=off` 启动关掉这层校验。
+> 需要 Node.js 20+（推荐 20/22，`package.json` 的 `engines` 已锁定）。默认只监听 `127.0.0.1`，不对外网开放。
+
+## 首次配置
+
+1. 点左下角「服务商与密钥」，把对应服务商的 API Key 粘进去，保存。
+2. 点「测试连接」验证 Key 是否可用；点「拉取模型列表」可以把该服务商的可用模型同步到右上角下拉框。
+3. 顶部选择服务商 + 模型，直接开聊。
+
+密钥默认只存在本机浏览器 localStorage。若不想放在浏览器里，可复制 `config.example.json` 为 `config.json`，把 Key 写进去，本地服务会自动使用（界面上会显示「服务端已配置」）。`config.json` 已在 `.gitignore` 中，不会误提交。
 
 ## 功能
 
-**对话**
-
-- 三类协议适配器（OpenAI 兼容 / Anthropic / Gemini），流式输出，首字延迟、耗时、token、估算费用实时可见。
-- 多模型对比：同题并发最多 3 个模型，分栏展示。
-- 多模型协作：汇总（MoA）、接力、评审三种策略，过程可展开、可中途停止。
-- 思考过程单独折叠（DeepSeek reasoning、Claude thinking、Gemini thought），不混入正文。
-- 对话本地保存、搜索、删除、单条重新生成；**双击侧栏标题可改名**。
-- **编辑后重发**：点用户气泡右侧的 ✎ 修改提问，这条之后的回答会作废并自动重发。
-- **全量导入导出**：侧栏「导出全部」生成 `工作台对话备份-时间.json`，「导入备份」按 id 合并、同 id 保留较新的那份，上限 200 条。
-- 回答因 `max_tokens` 被截断时，页面会提示“可以调高上限或直接说继续”。
-
-**多模态与资料库**
-
-- 图片提问：🖼 按钮选图，最多 4 张，自动压到最长边 1280（PNG 保透明），随最后一条提问发出；三通道都会转成各自格式（Anthropic `image` block / Gemini `inlineData` / OpenAI `image_url`）。
-- 本机资料库检索：📚 开关打开后，每次提问先查本机「文件管理系统」的全文索引，把命中片段附在提问后面，回答会注明文件名。需要在 `config.json` 里配 `rag`，见下。
-
-**工程**
-
-- 请求统计条（输入框下方）：耗时、首字、输入→输出 token、费用、缓存命中、工具名、本页累计。
-- 上下文预算：超长对话按字符裁掉最旧的部分，`CONTEXT_CHARS` 默认 60000，图片按 2000 字符折算。
-- 工具调用（function calling）透传：三通道都会把工具定义转成上游格式，并把流式增量聚合成 `tool_calls` 事件；前端目前展示工具名，不自动执行。
-- Anthropic 系统提示词带 `cache_control: ephemeral`，命中的缓存 token 会出现在统计条里。
-- 上游 429 / 5xx 自动退避重试一次；单次请求超时默认 180 秒；SSE 有心跳，长任务不会莫名断流。
-- 每次对话往 `logs/workbench.log` 追加一行元信息（服务商、模型、耗时、token、状态），不记密钥、不记正文。
-
-## 配置
-
-两种方式，任选其一或混用：
-
-1. 界面「服务商与密钥」里填 Key，存在本机浏览器 localStorage（默认）。
-2. 复制 `config.example.json` 为 `config.json`，写进服务端；界面上会显示「服务端已配置」。`config.json` 在 `.gitignore` 里，不会被提交。
-
-```json
-{
-  "providers": {
-    "deepseek": { "apiKey": "sk-...", "baseUrl": "https://api.deepseek.com/v1" },
-    "openai":   { "apiKey": "sk-...", "baseUrl": "https://api.openai.com/v1" }
-  },
-  "rag": {
-    "baseUrl": "http://127.0.0.1:8765",
-    "token": "文件管理系统的访问令牌",
-    "limit": 5
-  }
-}
-```
-
-`rag` 是可选的：`baseUrl` 指向本机文件管理系统，`token` 是它登录后返回的令牌（勾了“记住我”的话，可以在它的 `data/remember.json` 里找到）。`limit` 是引用片段条数，默认 5、最多 20。没配时点 📚 会直接提示去哪配，不会挡住正常提问。
-
-### Base URL 规则
-
-- `127.0.0.1` / `localhost` **默认放行**：one-api、new-api、llama.cpp 这类本地中转直接填本机地址就能用。
-- 局域网地址（`10.x`、`192.168.x`、`172.16–31.x`）默认拦截，避免把本地服务当成探测内网的跳板；确实要连内网 GPU 时把服务商选成 **Ollama** 或 **自定义**。
-- 只接受 `http` / `https`，且不允许在 URL 里夹带账号密码。
-
-## 服务端接口
-
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/healthz` | 健康检查：版本、Node 版本、运行时长、是否开启令牌校验 |
-| GET | `/api/providers` | 服务商目录、默认模型、服务端是否已配 Key |
-| POST | `/api/chat` | 对话主入口，返回 SSE 流 |
-| POST | `/api/list-models` | 拉取某服务商的模型列表 |
-| POST | `/api/test` | 连通性测试，返回耗时与模型数量 |
-| GET | `/api/rag/status` | 资料库地址与令牌是否就绪 |
-| POST | `/api/rag` | `{query}` → 命中文件与片段（转调 `GET /api/search/fulltext`） |
-
-`/api/*` 需要本地令牌（`x-workbench-token`），并校验 Origin 只接受本机页面。
-
-`/api/chat` 的 SSE 事件：
-
-- `delta`：正文增量
-- `reasoning`：思考增量
-- `tool_calls`：聚合后的工具调用（在 `done` 之前发一次）
-- `done`：`latencyMs`、`ttftMs`、`usage {input,output,total}`、`cost {usd,inputPer1M,outputPer1M}`、`cache {read,write}`、`truncated`
-- `error`：`message`，人类可读的错误说明
-
-环境变量：
-
-| 变量 | 默认 | 作用 |
-| --- | --- | --- |
-| `PORT` / `HOST` | `8787` / `127.0.0.1` | 监听地址 |
-| `UPSTREAM_TIMEOUT_MS` | `180000` | 单次上游请求超时 |
-| `CONTEXT_CHARS` | `60000` | 上下文预算（字符） |
-| `MAX_BODY_BYTES` | `10485760` | 请求体上限（10MB，够带图） |
-| `WORKBENCH_AUTH` | 开 | 设 `off` 关闭本地令牌校验（CI / 脚本用） |
-| `WORKBENCH_TOKEN` | 随机 | 固定令牌，便于脚本调用 |
-| `WORKBENCH_LOG_DIR` | `logs` | 对话元信息日志目录 |
+- **多模型统一入口**：OpenAI 兼容协议、Anthropic 原生协议、Gemini 原生协议三类适配器，新增服务商只要在 `server.js` 的 `PROVIDERS` 里加一行。
+- **流式输出**：SSE 逐字返回，显示首字延迟、总耗时、输入/输出 token。
+- **多模型对比**：同一条问题同时发给最多 3 个模型，几栏并排流式作答，结果保存在对话里。
+- **多模型协作**（三种协同策略）：
+  - **汇总（MoA）**：N 个模型并行作答同一问题，再由指定的汇总模型融合成一份最终结论，去重、纠错、补齐。
+  - **接力**：模型按顺序接力，后一棒在前一棒的输出上继续完善，最后一棒即最终结果。
+  - **评审**：A 起草 → B 严格评审 → A 按评审意见修订定稿，全过程可见，每一步都能单独查看。
+  协作过程按步骤完整展示、可中途停止，最终结论会作为后续对话的上下文。
+- **自定义模型 ID**：下拉框选「✎ 自定义模型…」，任何新模型不用改代码。
+- **资料库检索（RAG）**：接入本机文件管理系统的全文检索，把命中片段作为上下文再交给模型；在 `config.json` 配 `rag.baseUrl` 与 `rag.token` 即可。
+- **对话管理**：本地保存全部对话，支持搜索、删除、单条重新生成；全量对话可导出/导入 JSON，按 id 去重合并。
+- **请求统计**：每条回答显示耗时、首字延迟、输入/输出 tokens、估算费用、缓存命中与工具调用。
+- **图片附件**：支持随消息发送图片，前端自动压到最长边 1280、JPEG 0.82，避免撑爆存储和请求体。
+- **参数面板**：temperature、最大输出 tokens、系统提示词，按需调节。
+- **导出**：当前对话一键导出 Markdown；侧栏对话双击即可改名。
+- **思考过程**：DeepSeek R1、Gemini thinking 等模型的 reasoning 内容单独折叠展示，不混入正文。
+- **用量日志**：每次调用追加一行 JSON 到 `logs/workbench.log`，只记服务商、模型、耗时、tokens、状态，不记密钥和正文。
 
 ## 目录结构
 
 ```
 0012101-workbench/
-├── server.js              本地服务：静态资源、三协议流式代理、资料库代理、令牌与心跳
+├── server.js              本地服务入口：路由、上游适配、静态资源
 ├── src/
-│   ├── security.js        Base URL 校验、来源校验、定长 token 比较
-│   ├── sse.js             SSE 解析与心跳
-│   ├── prices.js          单价表与费用估算
-│   └── logger.js          对话元信息日志
+│   ├── security.js        Base URL 校验、私网拦截、来源校验、token 比较
+│   ├── sse.js             上游 SSE 解析 + 下行心跳
+│   ├── prices.js          费用估算价目表
+│   └── logger.js          结构化用量日志
 ├── public/
-│   ├── index.html         含 __API_TOKEN__ 占位，由服务端启动时替换
+│   ├── index.html
 │   ├── style.css
-│   ├── app.js             主界面：渲染、Markdown、流式、对比、协作、设置
-│   ├── storage-guard.js   localStorage 配额兜底
-│   ├── api-auth.js        给所有 /api 请求自动带上本地令牌
-│   ├── notice.js          截断提示
-│   └── p2-ui.js           增强模块：导入导出、改名、统计条、图片、RAG、编辑重发
-├── test/                  node:test 单元测试（security / sse / prices）
-├── config.example.json
+│   ├── app.js             前端主逻辑：渲染、Markdown、流式、对比、设置
+│   ├── api-auth.js        给 /api 请求自动带本地 token
+│   ├── notice.js          回答被 max_tokens 截断时提示
+│   ├── p2-ui.js           全量导入导出、统计条、图片附件、双击改名
+│   └── storage-guard.js   localStorage 容量保护
+├── test/                  node:test 单元测试（安全校验、SSE、价目表）
+├── .github/workflows/     CI：语法 + 测试 + 冒烟 + 鉴权校验
+├── config.example.json    服务端密钥配置示例
+├── SECURITY.md            安全说明与漏洞反馈方式
+├── CHANGELOG.md           版本记录
 ├── 启动工作台.bat
-├── .github/workflows/ci.yml
 └── package.json
 ```
 
-`p2-ui.js` 不依赖 `app.js` 的内部函数，只用它写进 localStorage 的数据和页面上的 DOM 结构，所以 `app.js` 升级或回滚都不会连带坏掉。
+## 常用 Base URL
 
-## 常见问题
+| 服务商 | Base URL |
+| --- | --- |
+| OpenAI | `https://api.openai.com/v1` |
+| Anthropic | `https://api.anthropic.com/v1` |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` |
+| DeepSeek | `https://api.deepseek.com/v1` |
+| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` |
+| 月之暗面 Kimi | `https://api.moonshot.cn/v1` |
+| 阿里通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| 硅基流动 | `https://api.siliconflow.cn/v1` |
+| OpenRouter | `https://openrouter.ai/api/v1` |
+| Ollama 本地 | `http://localhost:11434/v1`（Key 可留空） |
 
-- **端口被占用**：`$env:PORT=8788; node server.js`，或 `PORT=8788 node server.js`。
-- **接口返回 401**：页面没拿到令牌，刷新即可；脚本调用请带 `x-workbench-token`，或用 `WORKBENCH_AUTH=off` 启动。
-- **网络连接失败**：检查 Base URL 是否可达；国内直连 OpenAI / Anthropic 一般需要代理或中转，把 Base URL 换成中转地址、服务商选「自定义」即可。
-- **连不上内网模型服务**：服务商选 Ollama / 自定义，或填 `127.0.0.1` 的本机地址。
-- **回答突然变短或丢前文**：对话超过 `CONTEXT_CHARS` 后会丢弃最早的消息，需要更长上下文就调大这个值。
-- **图片发不出去**：单张压完仍很大时会被上游拒绝，换小图或调低分辨率再试。
-- **资料库检索总是失败**：确认文件管理系统在跑（默认 8765）、令牌没过期、全文索引已建好。
+在国内直连 OpenAI / Anthropic 通常需要代理或中转服务，把 Base URL 换成你的中转地址即可（只要是 OpenAI 兼容协议，选「自定义」就能用）。
 
-## 安全边界
+## 加一个服务商
 
-- 只监听 `127.0.0.1`，不对外网开放。
-- `/api/*` 双重校验：Origin 只认本机页面，外加每次启动随机生成的本地令牌（定长比较）。
-- Base URL 默认拒绝局域网地址，本机回环放行（本地中转与 Ollama 需要）；只允许 http/https，拒绝内嵌账号密码。
-- Gemini 的 Key 放请求头（`x-goog-api-key`），不拼进 URL，避免进代理日志和浏览历史。
-- 静态资源做了路径穿越防护；请求体有大小上限。
-- Key 存在浏览器 localStorage 或本机 `config.json`，都不入库、不上传；日志只记元信息。
+编辑 `server.js` 顶部的 `PROVIDERS`：
 
-## 开发
-
-```powershell
-npm run check     # server.js + src/* + public/* 语法检查
-npm test          # node:test 单元测试
-node server.js    # 本地起服务
+```js
+{
+  id: 'myapi', name: '我的中转', kind: 'openai',
+  baseUrl: 'https://my-proxy.example.com/v1',
+  keyUrl: '',
+  models: ['gpt-4o', 'deepseek-chat'],
+}
 ```
 
-改服务商：编辑 `server.js` 的 `PROVIDERS`，加一条 `{ id, name, kind, baseUrl, models }` 即可，前端下拉框会自动出现。
+重启服务即可，前端下拉框自动出现。想在统计条里显示费用估算，再到 `src/prices.js` 加一条对应型号的单价；不加就只显示 tokens，不会瞎算。
 
-## 版本
+## 资料库检索（RAG）
 
-当前 `1.1.0`。变更集中在：流式健壮性、本地令牌与来源校验、上下文预算、function calling、Anthropic 缓存、Gemini 思考开关、成本估算与日志、多模态图片、RAG、导入导出、编辑重发与界面增强。
+工作台可以把本机「文件管理系统」的全文检索结果当作上下文。密钥只放服务端，不要让浏览器直连：
 
-## 许可
+```json
+{
+  "rag": {
+    "baseUrl": "http://127.0.0.1:8765",
+    "token": "你的文件管理系统访问令牌",
+    "limit": 5
+  }
+}
+```
 
-MIT
+- `GET /api/rag/status`：返回是否已配置令牌（不泄露令牌本身）。
+- `POST /api/rag`：`{ "query": "关键词", "limit": 5 }`，返回命中的文件名、位置、摘要片段和拼好的上下文。
+- RAG 基地址允许本机/内网，因为资料库本来就在本机；其它 `/api/chat` 服务商仍按私网拦截规则处理。
+
+## 安全与本地鉴权
+
+- 服务默认只监听 `127.0.0.1`，并校验 `Origin`，只接受本机工作台页面调用。
+- 每次启动会生成随机本地 token，注入首页 `<meta name="api-token">`；所有 `/api` 请求需带 `x-workbench-token` 请求头，防止本机其它程序直接借用你的密钥。
+- 首页刷新后 token 会重新下发；如果看到「缺少或错误的本地访问令牌」，刷新页面即可。需要给脚本调用时，可设置 `WORKBENCH_TOKEN=xxx` 固定 token，或 `WORKBENCH_AUTH=off` 关闭鉴权（仅限本机可信环境）。
+- Base URL 只允许 http/https，禁止带账号密码；除 Ollama / 自定义网关外，一律拦截本机与内网地址，避免被当成 SSRF 跳板。
+- 请求体默认上限 10MB，可用 `MAX_BODY_BYTES` 调整；上游长时间无输出时每 15 秒发一次 SSE 心跳，避免代理掐断连接。
+- 服务端密钥可放 `config.json`（已 gitignore），避免长期留在浏览器 localStorage。发现安全问题请按 `SECURITY.md` 的方式反馈。
+
+## 说明
+
+- 所有请求都由本机 `server.js` 转发，浏览器不直接跨域访问各家 API，避免 CORS 问题。
+- 对话记录存在浏览器 localStorage，清理浏览器数据会清空历史；重要对话请先导出 JSON 备份。
+- 端口被占用时，用 `PORT=8788 node server.js` 换一个端口。
+- 健康检查：`GET /healthz` 返回版本、运行时长与鉴权状态，可用于脚本或监控探活。
+- 跑测试：`npm test`（Node 20+ 自带 `node:test`，无需安装依赖）。
