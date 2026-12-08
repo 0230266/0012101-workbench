@@ -121,7 +121,7 @@ function json(res, status, obj) {
 }
 
 function normBase(u) {
-  return String(u || '').trim().replace(/\/+$/, '');
+  return String(u || '').trim().replace(/\\/+$/, '');
 }
 
 function readJson(req) {
@@ -267,14 +267,23 @@ function toGeminiContents(messages) {
 /* 三个上游适配器                                                       */
 /* ------------------------------------------------------------------ */
 async function streamOpenAI(opts, res, stats, signal) {
-  const { baseUrl, apiKey, model, messages, temperature, maxTokens } = opts;
+  const { baseUrl, apiKey, model, messages, temperature, maxTokens, system } = opts;
   const url = normBase(baseUrl) + '/chat/completions';
   const headers = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = 'Bearer ' + apiKey;
 
-  const base = { model, messages: cleanMessages(messages) };
-  if (typeof temperature === 'number' && Number.isFinite(temperature)) base.temperature = temperature;
-  if (maxTokens) base.max_tokens = maxTokens;
+  const msgs = cleanMessages(messages);
+  // 系统提示词对 OpenAI 兼容通道同样生效（原来只传给了 Claude / Gemini）
+  if (system && String(system).trim()) msgs.unshift({ role: 'system', content: String(system).trim() });
+  // o1/o3/o4 等推理模型只认 max_completion_tokens，且不接受 temperature
+  const isReasoning = /^(o1|o3|o4|gpt-5)/i.test(String(model || ''));
+
+  const base = { model, messages: msgs };
+  if (typeof temperature === 'number' && Number.isFinite(temperature) && !isReasoning) base.temperature = temperature;
+  if (maxTokens) {
+    if (isReasoning) base.max_completion_tokens = maxTokens;
+    else base.max_tokens = maxTokens;
+  }
 
   let resp = await fetch(url, {
     method: 'POST',
@@ -450,7 +459,7 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
   } else if (Array.isArray(data.models)) {
     ids = data.models
       .filter((x) => !x.supportedGenerationMethods || x.supportedGenerationMethods.includes('generateContent'))
-      .map((x) => String(x.name || '').replace(/^models\//, ''))
+      .map((x) => String(x.name || '').replace(/^models\\//, ''))
       .filter(Boolean);
   }
   return [...new Set(ids.map(String))];
@@ -476,8 +485,9 @@ async function handleChat(req, res) {
 
   const controller = new AbortController();
   let finished = false;
-  req.on('close', () => {
-    if (!finished) {
+  // 用 res 的 close 判断客户端是否真的断开：req 的 close 在请求体读完时也会触发，容易误杀上游流
+  res.on('close', () => {
+    if (!finished && !res.writableEnded) {
       try { controller.abort(); } catch { /* noop */ }
     }
   });
