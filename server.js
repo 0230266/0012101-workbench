@@ -103,6 +103,38 @@ const PROVIDERS = [
   },
 ];
 
+// 单价表（美元 / 百万 tokens）：只用于估算费用展示，厂商调价后改这里就行
+const PRICES = {
+  openai: {
+    'gpt-4o': [2.5, 10], 'gpt-4o-mini': [0.15, 0.6],
+    'gpt-4.1': [2, 8], 'gpt-4.1-mini': [0.4, 1.6], 'gpt-4.1-nano': [0.1, 0.4],
+    'o4-mini': [0.9, 3.6],
+  },
+  anthropic: {
+    'claude-sonnet-4-5': [3, 15], 'claude-opus-4-1': [15, 30], 'claude-haiku-4-5': [1, 5],
+  },
+  gemini: {
+    'gemini-2.5-pro': [1.25, 10], 'gemini-2.5-flash': [0.3, 0.6], 'gemini-2.5-flash-lite': [0.15, 0.3],
+  },
+  deepseek: { 'deepseek-chat': [0.3, 0.6], 'deepseek-reasoner': [0.5, 1] },
+  zhipu: { 'glm-4.6': [0.6, 0.6] },
+  dashscope: { 'qwen3-max': [0.4, 1.2] },
+  moonshot: { 'kimi-k2-0905-preview': [0.6, 2.4] },
+};
+
+function estimateCost(provider, model, usage) {
+  if (!usage || typeof usage.input !== 'number' || typeof usage.output !== 'number') return null;
+  const table = PRICES[provider] || {};
+  const name = String(model || '');
+  let hit = null;
+  for (const key of Object.keys(table)) {
+    if (name === key || name.startsWith(key)) { hit = table[key]; break; }
+  }
+  if (!hit) return null;
+  const usd = (usage.input / 1e6) * hit[0] + (usage.output / 1e6) * hit[1];
+  return { usd: Number(usd.toFixed(6)), inputPer1M: hit[0], outputPer1M: hit[1] };
+}
+
 const CONFIG_CACHE = { mtime: 0, data: {} };
 
 function loadConfig() {
@@ -341,6 +373,52 @@ function trimForContext(messages, budget = CONTEXT_CHARS) {
   return kept;
 }
 
+// 工具定义转换：前端统一按 OpenAI 的 {type:'function', function:{...}} 传，这里转成各家格式
+function toAnthropicTools(tools) {
+  const out = [];
+  for (const t of tools) {
+    const fn = t && (t.function || t);
+    if (!fn || !fn.name) continue;
+    const item = { name: fn.name, input_schema: fn.parameters || { type: 'object', properties: {} } };
+    if (fn.description) item.description = fn.description;
+    out.push(item);
+  }
+  return out;
+}
+
+function toAnthropicToolChoice(tc) {
+  if (!tc) return null;
+  if (tc === 'auto') return { type: 'auto' };
+  if (tc === 'required' || tc === 'any') return { type: 'any' };
+  if (tc === 'none') return null;
+  const name = (tc.function && tc.function.name) || tc.name;
+  return name ? { type: 'tool', name } : null;
+}
+
+function toGeminiTools(tools) {
+  const decls = [];
+  for (const t of tools) {
+    const fn = t && (t.function || t);
+    if (!fn || !fn.name) continue;
+    const d = { name: fn.name };
+    if (fn.description) d.description = fn.description;
+    if (fn.parameters) d.parameters = fn.parameters;
+    decls.push(d);
+  }
+  return decls.length ? [{ functionDeclarations: decls }] : null;
+}
+
+// 流式工具调用收集（OpenAI 增量 / Anthropic input_json_delta / Gemini functionCall 共用）
+function pushToolCall(stats, index, patch) {
+  if (!stats.toolCalls) stats.toolCalls = [];
+  const i = typeof index === 'number' && index >= 0 ? index : 0;
+  const slot = stats.toolCalls[i] || (stats.toolCalls[i] = { id: '', name: '', arguments: '' });
+  if (patch.id) slot.id = patch.id;
+  if (patch.name) slot.name = patch.name;
+  if (patch.arguments) slot.arguments += patch.arguments;
+  return slot;
+}
+
 function toAnthropicMessages(messages) {
   const out = [];
   for (const m of cleanMessages(messages)) {
@@ -373,7 +451,7 @@ function toGeminiContents(messages) {
 /* 三个上游适配器                                                       */
 /* ------------------------------------------------------------------ */
 async function streamOpenAI(opts, res, stats, signal) {
-  const { baseUrl, apiKey, model, messages, temperature, maxTokens, system } = opts;
+  const { baseUrl, apiKey, model, messages, temperature, maxTokens, system, tools, toolChoice } = opts;
   const url = normBase(baseUrl) + '/chat/completions';
   const headers = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = 'Bearer ' + apiKey;
@@ -385,6 +463,9 @@ async function streamOpenAI(opts, res, stats, signal) {
   const isReasoning = /^(o1|o3|o4|gpt-5)/i.test(String(model || ''));
 
   const base = { model, messages: msgs };
+  // 工具定义按 OpenAI 原生格式直通，兼容网关也是同一套
+  if (Array.isArray(tools) && tools.length) base.tools = tools;
+  if (toolChoice) base.tool_choice = toolChoice;
   if (typeof temperature === 'number' && Number.isFinite(temperature) && !isReasoning) base.temperature = temperature;
   if (maxTokens) {
     if (isReasoning) base.max_completion_tokens = maxTokens;
@@ -424,6 +505,12 @@ async function streamOpenAI(opts, res, stats, signal) {
       if (text) sendDelta(res, text, stats);
       const r = d.reasoning_content || d.reasoning;
       if (typeof r === 'string' && r) sendReasoning(res, r, stats);
+      if (Array.isArray(d.tool_calls)) {
+        for (const tc of d.tool_calls) {
+          const fn = tc.function || {};
+          pushToolCall(stats, tc.index, { id: tc.id, name: fn.name, arguments: fn.arguments });
+        }
+      }
     }
     if (obj.usage) {
       stats.usage = {
@@ -436,7 +523,7 @@ async function streamOpenAI(opts, res, stats, signal) {
 }
 
 async function streamAnthropic(opts, res, stats, signal) {
-  const { baseUrl, apiKey, model, messages, temperature, maxTokens, system } = opts;
+  const { baseUrl, apiKey, model, messages, temperature, maxTokens, system, tools, toolChoice } = opts;
   const url = normBase(baseUrl) + '/messages';
   const payload = {
     model,
@@ -444,7 +531,16 @@ async function streamAnthropic(opts, res, stats, signal) {
     stream: true,
     messages: toAnthropicMessages(messages),
   };
-  if (system && String(system).trim()) payload.system = String(system);
+  // system 打上 cache_control：同一个系统提示词在一段时间内复用，省下重复的预填充费用
+  if (system && String(system).trim()) {
+    payload.system = [{ type: 'text', text: String(system), cache_control: { type: 'ephemeral' } }];
+  }
+  if (Array.isArray(tools) && tools.length) {
+    const mapped = toAnthropicTools(tools);
+    if (mapped.length) payload.tools = mapped;
+    const tc = toAnthropicToolChoice(toolChoice);
+    if (tc) payload.tool_choice = tc;
+  }
   if (typeof temperature === 'number' && Number.isFinite(temperature)) {
     payload.temperature = Math.max(0, Math.min(1, temperature));
   }
@@ -462,14 +558,20 @@ async function streamAnthropic(opts, res, stats, signal) {
   if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || `HTTP ${resp.status}`);
 
   await consumeSSE(resp, (ev) => {
-    if (ev.type === 'content_block_delta') {
+    if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
+      pushToolCall(stats, ev.index, { id: ev.content_block.id, name: ev.content_block.name });
+    } else if (ev.type === 'content_block_delta') {
       const d = ev.delta || {};
       if (d.type === 'text_delta' && d.text) sendDelta(res, d.text, stats);
       else if (d.type === 'thinking_delta' && d.thinking) sendReasoning(res, d.thinking, stats);
+      else if (d.type === 'input_json_delta') pushToolCall(stats, ev.index, { arguments: d.partial_json });
     } else if (ev.type === 'message_start') {
       const u = ev.message && ev.message.usage;
       if (u) {
         stats.usage = { input: u.input_tokens, output: u.output_tokens || 0, total: (u.input_tokens || 0) + (u.output_tokens || 0) };
+        if (u.cache_read_input_tokens || u.cache_creation_input_tokens) {
+          stats.cache = { read: u.cache_read_input_tokens || 0, write: u.cache_creation_input_tokens || 0 };
+        }
       }
     } else if (ev.type === 'message_delta') {
       const u = ev.usage;
@@ -487,7 +589,7 @@ async function streamAnthropic(opts, res, stats, signal) {
 }
 
 async function streamGemini(opts, res, stats, signal) {
-  const { baseUrl, apiKey, model, messages, temperature, maxTokens, system } = opts;
+  const { baseUrl, apiKey, model, messages, temperature, maxTokens, system, tools, thinking } = opts;
   // key 放请求头，别塞进 URL：查询串会进代理日志、Referer 和浏览器历史
   const url =
     normBase(baseUrl) +
@@ -496,9 +598,18 @@ async function streamGemini(opts, res, stats, signal) {
 
   const payload = { contents: toGeminiContents(messages) };
   if (system && String(system).trim()) payload.systemInstruction = { parts: [{ text: String(system) }] };
+  const gtools = Array.isArray(tools) && tools.length ? toGeminiTools(tools) : null;
+  if (gtools) payload.tools = gtools;
   const gc = {};
   if (typeof temperature === 'number' && Number.isFinite(temperature)) gc.temperature = temperature;
   if (maxTokens) gc.maxOutputTokens = maxTokens;
+  // 思考开关：前端传 thinking=true 或具体预算数字；不传就按模型默认（flash 系默认关）
+  if (thinking) {
+    gc.thinkingConfig = {
+      includeThoughts: true,
+      thinkingBudget: typeof thinking === 'number' ? thinking : 8192,
+    };
+  }
   if (Object.keys(gc).length) payload.generationConfig = gc;
 
   const resp = await fetchUpstream(url, {
@@ -514,7 +625,15 @@ async function streamGemini(opts, res, stats, signal) {
     const cand = obj.candidates && obj.candidates[0];
     if (cand && cand.content && Array.isArray(cand.content.parts)) {
       for (const part of cand.content.parts) {
-        if (!part || typeof part.text !== 'string') continue;
+        if (!part) continue;
+        if (part.functionCall) {
+          pushToolCall(stats, undefined, {
+            name: part.functionCall.name,
+            arguments: JSON.stringify(part.functionCall.args || {}),
+          });
+          continue;
+        }
+        if (typeof part.text !== 'string') continue;
         if (part.thought) sendReasoning(res, part.text, stats);
         else sendDelta(res, part.text, stats);
       }
@@ -616,6 +735,9 @@ async function handleChat(req, res) {
     temperature: body.temperature,
     maxTokens: body.maxTokens,
     system: body.system,
+    tools: body.tools,
+    toolChoice: body.toolChoice,
+    thinking: body.thinking,
   };
 
   try {
@@ -623,11 +745,16 @@ async function handleChat(req, res) {
     else if (p.kind === 'gemini') await streamGemini(opts, res, stats, controller.signal);
     else await streamOpenAI(opts, res, stats, controller.signal);
 
+    if (stats.toolCalls && stats.toolCalls.length) {
+      sseSend(res, { type: 'tool_calls', calls: stats.toolCalls.filter(Boolean) });
+    }
     sseSend(res, {
       type: 'done',
       latencyMs: Date.now() - stats.t0,
       ttftMs: stats.ttft || null,
       usage: stats.usage,
+      cost: estimateCost(p.id, model, stats.usage),
+      cache: stats.cache || null,
     });
   } catch (err) {
     const message = controller.signal.aborted
