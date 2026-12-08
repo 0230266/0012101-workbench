@@ -17,7 +17,7 @@ const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 180000);
 // 上下文预算（字符）：对话很长时只发送最近的部分，避免越聊越贵、甚至超出模型上限
 const CONTEXT_CHARS = Number(process.env.CONTEXT_CHARS || 60000);
 // 只接受本机页面发起的跨域请求，挡住其它网页借用本地服务
-const ALLOWED_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
+const ALLOWED_ORIGINS = new Set([$Hhttp://127.0.0.1:$D{PORT}$H, $Hhttp://localhost:$D{PORT}$H]);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -292,7 +292,7 @@ function sseInit(res) {
 
 function sseSend(res, obj) {
   try {
-    res.write('data: ' + JSON.stringify(obj) + '\n\n');
+    res.write('data: ' + JSON.stringify(obj) + '$B n$B n');
   } catch {
     /* client gone */
   }
@@ -321,8 +321,8 @@ async function consumeSSE(resp, onObj, signal) {
     for await (const chunk of resp.body) {
       buf += decoder.decode(chunk, { stream: true });
       let idx;
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx).replace(/\r$/, '');
+      while ((idx = buf.indexOf('$B n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/$B r$D/, '');
         buf = buf.slice(idx + 1);
         if (!line || line.startsWith(':') || !line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
@@ -349,11 +349,44 @@ async function consumeSSE(resp, onObj, signal) {
 /* ------------------------------------------------------------------ */
 /* 消息格式转换                                                         */
 /* ------------------------------------------------------------------ */
+// 消息内容既可能是纯字符串，也可能是 [{type:'text'},{type:'image_url'}] 这样的多模态数组
+function contentChars(content) {
+  if (typeof content === 'string') return content.length;
+  if (!Array.isArray(content)) return 0;
+  let n = 0;
+  for (const p of content) {
+    if (!p) continue;
+    if (typeof p.text === 'string') n += p.text.length;
+    else if (p.type === 'image_url' || p.type === 'image') n += 2000; // 图片按固定量估算预算
+  }
+  return n;
+}
+
+function hasContent(content) {
+  if (typeof content === 'string') return !!content.trim();
+  if (!Array.isArray(content)) return false;
+  return content.some((p) => p && (
+    (typeof p.text === 'string' && p.text.trim()) ||
+    p.type === 'image_url' || p.type === 'image' || p.inlineData
+  ));
+}
+
 function cleanMessages(messages) {
   if (!Array.isArray(messages)) return [];
   return messages
-    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && hasContent(m.content))
     .map((m) => ({ role: m.role, content: m.content }));
+}
+
+// 从多模态片段里抽出 data URL 的 mime 与 base64 内容
+function splitDataUrl(url) {
+  const m = /^data:([^;,]+);base64,(.*)$D/.exec(String(url || ''));
+  return m ? { mime: m[1], data: m[2] } : null;
+}
+
+function imageUrlOf(part) {
+  if (!part) return '';
+  return (part.image_url && part.image_url.url) || part.url || (part.source && part.source.url) || '';
 }
 
 // 上下文预算：按字符从最旧的消息往前丢，system 单独传不占预算；最后一条始终保留
@@ -363,8 +396,9 @@ function trimForContext(messages, budget = CONTEXT_CHARS) {
   let total = 0;
   let cut = list.length;
   for (let i = list.length - 1; i >= 0; i--) {
-    if (total + list[i].content.length > budget && cut < list.length) break;
-    total += list[i].content.length;
+    const len = contentChars(list[i].content);
+    if (total + len > budget && cut < list.length) break;
+    total += len;
     cut = i;
   }
   const kept = list.slice(cut);
@@ -419,28 +453,71 @@ function pushToolCall(stats, index, patch) {
   return slot;
 }
 
+// OpenAI 的 content 转 Claude 的 content block：文本保留，data URL 图片转 base64 source
+function toAnthropicContent(content) {
+  if (typeof content === 'string') return content;
+  const blocks = [];
+  for (const p of content) {
+    if (!p) continue;
+    if (typeof p.text === 'string' && p.text.trim()) {
+      blocks.push({ type: 'text', text: p.text });
+      continue;
+    }
+    if (p.type === 'image_url' || p.type === 'image') {
+      const img = splitDataUrl(imageUrlOf(p));
+      if (img) blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mime, data: img.data } });
+    }
+  }
+  return blocks.length ? blocks : '';
+}
+
 function toAnthropicMessages(messages) {
   const out = [];
   for (const m of cleanMessages(messages)) {
+    const c = toAnthropicContent(m.content);
+    if (!c || (Array.isArray(c) && !c.length)) continue;
+    const blocks = Array.isArray(c) ? c : [{ type: 'text', text: c }];
     if (out.length && out[out.length - 1].role === m.role) {
-      out[out.length - 1].content += '\n\n' + m.content;
+      const prev = out[out.length - 1];
+      const prevBlocks = Array.isArray(prev.content) ? prev.content : [{ type: 'text', text: prev.content }];
+      prev.content = prevBlocks.concat(blocks);
     } else {
-      out.push({ role: m.role, content: m.content });
+      out.push({ role: m.role, content: blocks });
     }
   }
-  if (!out.length) out.push({ role: 'user', content: '你好' });
-  if (out[0].role === 'assistant') out.unshift({ role: 'user', content: '继续' });
+  if (!out.length) out.push({ role: 'user', content: [{ type: 'text', text: '你好' }] });
+  if (out[0].role === 'assistant') out.unshift({ role: 'user', content: [{ type: 'text', text: '继续' }] });
   return out;
+}
+
+// OpenAI 的 content 转 Gemini 的 parts：文本保留，data URL 图片转 inlineData
+function toGeminiParts(content) {
+  if (typeof content === 'string') return [{ text: content }];
+  const parts = [];
+  for (const p of content) {
+    if (!p) continue;
+    if (typeof p.text === 'string' && p.text.trim()) {
+      parts.push({ text: p.text });
+      continue;
+    }
+    if (p.type === 'image_url' || p.type === 'image') {
+      const img = splitDataUrl(imageUrlOf(p));
+      if (img) parts.push({ inlineData: { mimeType: img.mime, data: img.data } });
+    }
+  }
+  return parts;
 }
 
 function toGeminiContents(messages) {
   const out = [];
   for (const m of cleanMessages(messages)) {
     const role = m.role === 'assistant' ? 'model' : 'user';
+    const parts = toGeminiParts(m.content);
+    if (!parts.length) continue;
     if (out.length && out[out.length - 1].role === role) {
-      out[out.length - 1].parts.push({ text: m.content });
+      out[out.length - 1].parts.push(...parts);
     } else {
-      out.push({ role, parts: [{ text: m.content }] });
+      out.push({ role, parts });
     }
   }
   if (!out.length || out[0].role !== 'user') out.unshift({ role: 'user', parts: [{ text: '你好' }] });
@@ -491,7 +568,7 @@ async function streamOpenAI(opts, res, stats, signal) {
   }
 
   if (!resp.ok) {
-    throw new Error(extractError(await resp.text().catch(() => '')) || `HTTP ${resp.status}`);
+    throw new Error(extractError(await resp.text().catch(() => '')) || $HHTTP $D{resp.status}$H);
   }
 
   await consumeSSE(resp, (obj) => {
@@ -555,7 +632,7 @@ async function streamAnthropic(opts, res, stats, signal) {
     signal,
     body: JSON.stringify(payload),
   });
-  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || `HTTP ${resp.status}`);
+  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || $HHTTP $D{resp.status}$H);
 
   await consumeSSE(resp, (ev) => {
     if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
@@ -618,7 +695,7 @@ async function streamGemini(opts, res, stats, signal) {
     signal,
     body: JSON.stringify(payload),
   });
-  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || `HTTP ${resp.status}`);
+  if (!resp.ok) throw new Error(extractError(await resp.text().catch(() => '')) || $HHTTP $D{resp.status}$H);
 
   await consumeSSE(resp, (obj) => {
     if (obj.error) throw new Error(extractError(JSON.stringify(obj)));
@@ -677,7 +754,7 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
 
   const resp = await fetchUpstream(url, { headers });
   const text = await resp.text().catch(() => '');
-  if (!resp.ok) throw new Error(extractError(text) || `HTTP ${resp.status}`);
+  if (!resp.ok) throw new Error(extractError(text) || $HHTTP $D{resp.status}$H);
 
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('返回内容不是合法 JSON'); }
@@ -714,7 +791,7 @@ async function handleChat(req, res) {
   const badBase = checkBaseUrl(baseUrl);
   if (badBase) return json(res, 400, { error: badBase });
   if (!apiKey && !p.allowEmptyKey) {
-    return json(res, 400, { error: `请先在「服务商与密钥」里填写 ${p.name} 的 API Key` });
+    return json(res, 400, { error: $H请先在「服务商与密钥」里填写 $D{p.name} 的 API Key$H });
   }
 
   const controller = new AbortController();
@@ -880,7 +957,7 @@ server.listen(PORT, HOST, () => {
   console.log('  ╭──────────────────────────────────────────╮');
   console.log('  │   多模型 AI 工作台已启动                 │');
   console.log('  ╰──────────────────────────────────────────╯');
-  console.log(`  地址:  http://localhost:${PORT}`);
-  console.log(`  配置:  ${fs.existsSync(CONFIG_PATH) ? CONFIG_PATH : '（未使用 config.json，密钥保存在浏览器）'}`);
+  console.log($H  地址:  http://localhost:$D{PORT}$H);
   console.log('');
+  console.log('  按 Ctrl+C 停止服务');
 });
