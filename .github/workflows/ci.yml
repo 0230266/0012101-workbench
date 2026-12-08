@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: 语法检查
+        run: |
+          node --check server.js
+          node --check public/app.js
+          node --check public/storage-guard.js
+
+      - name: 启动冒烟测试
+        run: |
+          PORT=8899 node server.js &
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8899/api/providers -o /tmp/providers.json; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != "1" ]; then echo "服务未在 30 秒内就绪"; exit 1; fi
+          node -e "const j=require('/tmp/providers.json'); if(!Array.isArray(j.providers)||j.providers.length===0){console.error('providers 为空');process.exit(1)} console.log('providers:',j.providers.map(p=>p.id).join(','))"
+          curl -sf http://127.0.0.1:8899/ | grep -q 'storage-guard.js'
+          echo "首页已正确加载 storage-guard"
