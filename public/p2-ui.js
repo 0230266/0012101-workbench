@@ -1,0 +1,311 @@
+/* P2 增强模块：不改动 app.js，只利用它已经写进 localStorage 的数据和公开的 DOM 结构
+ * 1) 全量导出 / 导入对话（JSON，按 id 去重，保留较新的版本）
+ * 2) 双击侧栏对话改名（写回 localStorage 后刷新页面生效）
+ * 3) 请求统计条：耗时、首字延迟、tokens、估算费用、缓存命中、工具调用
+ * 与 app.js 共享同一份数据，app.js 升级或回滚都不影响这里的逻辑。
+ */
+(function () {
+  'use strict';
+
+  var LS_CONVS = 'aw.convs.v1';
+  var MAX_CONVS = 200;
+  var totalCost = 0;
+  var totalCalls = 0;
+
+  /* ---------------- 纯函数（可被测试调用） ---------------- */
+
+  // 合并两份对话列表：同 id 取 updatedAt 较新的那份
+  function mergeConvs(current, incoming) {
+    var byId = Object.create(null);
+    var order = [];
+    function put(c) {
+      if (!c || typeof c !== 'object' || !c.id) return;
+      var old = byId[c.id];
+      if (!old) { byId[c.id] = c; order.push(c.id); return; }
+      if ((c.updatedAt || 0) > (old.updatedAt || 0)) byId[c.id] = c;
+    }
+    (Array.isArray(current) ? current : []).forEach(put);
+    (Array.isArray(incoming) ? incoming : []).forEach(put);
+    var list = order.map(function (id) { return byId[id]; });
+    list.sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+    return list.slice(0, MAX_CONVS);
+  }
+
+  // 解析 SSE 片段，返回本次新出现的事件数组（保留未完成的尾巴）
+  function parseSSE(buf, chunk) {
+    var text = buf + chunk;
+    var events = [];
+    while (true) {
+      var idx = text.indexOf('\n\n');
+      if (idx < 0) break;
+      var block = text.slice(0, idx);
+      text = text.slice(idx + 2);
+      var lines = block.split('\n');
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        if (line.indexOf('data:') !== 0) continue;
+        var payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try { events.push(JSON.parse(payload)); } catch (e) { /* 忽略坏行 */ }
+      }
+    }
+    return { rest: text, events: events };
+  }
+
+  function fmtNum(n) {
+    if (typeof n !== 'number' || !isFinite(n)) return '—';
+    return n.toLocaleString('zh-CN');
+  }
+
+  function fmtCost(usd) {
+    if (typeof usd !== 'number' || !isFinite(usd)) return '';
+    if (usd === 0) return '$0';
+    if (usd < 0.0001) return '$' + usd.toFixed(6);
+    return '$' + usd.toFixed(4);
+  }
+
+  function fmtMs(ms) {
+    if (typeof ms !== 'number' || !isFinite(ms) || ms <= 0) return '—';
+    return ms < 1000 ? Math.round(ms) + 'ms' : (ms / 1000).toFixed(1) + 's';
+  }
+
+  /* ---------------- 存储读写 ---------------- */
+
+  function readConvs() {
+    try {
+      var raw = localStorage.getItem(LS_CONVS);
+      var list = raw ? JSON.parse(raw) : [];
+      return Array.isArray(list) ? list : [];
+    } catch (e) { return []; }
+  }
+
+  function writeConvs(list) {
+    localStorage.setItem(LS_CONVS, JSON.stringify(list));
+  }
+
+  /* ---------------- 界面元素 ---------------- */
+
+  function ensureStyle() {
+    if (document.getElementById('p2-style')) return;
+    var s = document.createElement('style');
+    s.id = 'p2-style';
+    s.textContent = [
+      '.p2-io{display:flex;gap:6px;margin:0 0 8px}',
+      '.p2-io button{flex:1;background:transparent;border:1px solid #2a3147;color:#aab3c9;',
+      'border-radius:8px;padding:6px 8px;font-size:12px;cursor:pointer;font-family:inherit}',
+      '.p2-io button:hover{border-color:#5b6cff;color:#fff}',
+      '.p2-stats{margin-top:6px;font-size:11.5px;line-height:1.6;color:#7b849c;display:none}',
+      '.p2-stats b{color:#aab3c9;font-weight:600}',
+      '.p2-stats .p2-acc{color:#6d78a0}'
+    ].join('');
+    document.head.appendChild(s);
+  }
+
+  function buildIO() {
+    var foot = document.querySelector('.side-foot');
+    if (!foot || document.getElementById('p2-io')) return;
+    var box = document.createElement('div');
+    box.id = 'p2-io';
+    box.className = 'p2-io';
+    box.innerHTML = '<button type="button" id="p2-export">导出全部</button>' +
+      '<button type="button" id="p2-import">导入备份</button>';
+    foot.insertBefore(box, foot.firstChild);
+
+    var file = document.createElement('input');
+    file.type = 'file';
+    file.accept = 'application/json,.json';
+    file.style.display = 'none';
+    box.appendChild(file);
+
+    document.getElementById('p2-export').addEventListener('click', function () {
+      var list = readConvs();
+      if (!list.length) { notice('还没有对话可以导出'); return; }
+      var pack = { app: 'ai-multi-model-workbench', exportedAt: new Date().toISOString(), conversations: list };
+      var blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
+      var a = document.createElement('a');
+      var d = new Date();
+      a.href = URL.createObjectURL(blob);
+      a.download = '工作台对话备份-' + d.getFullYear() + ('0' + (d.getMonth() + 1)).slice(-2) +
+        ('0' + d.getDate()).slice(-2) + '-' + ('0' + d.getHours()).slice(-2) + ('0' + d.getMinutes()).slice(-2) + '.json';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      notice('已导出 ' + list.length + ' 条对话');
+    });
+
+    document.getElementById('p2-import').addEventListener('click', function () { file.click(); });
+    file.addEventListener('change', function () {
+      var f = file.files && file.files[0];
+      if (!f) return;
+      var fr = new FileReader();
+      fr.onload = function () {
+        var data;
+        try { data = JSON.parse(String(fr.result)); } catch (e) { notice('文件不是合法 JSON，导入取消'); return; }
+        var incoming = Array.isArray(data) ? data : (data && data.conversations);
+        if (!Array.isArray(incoming)) { notice('没找到 conversations 字段，导入取消'); return; }
+        var clean = incoming.filter(function (c) { return c && c.id && Array.isArray(c.messages); });
+        if (!clean.length) { notice('文件里没有可用的对话'); return; }
+        var merged = mergeConvs(readConvs(), clean);
+        try {
+          writeConvs(merged);
+        } catch (e) {
+          notice('本地空间不足，导入失败；请先导出并删除部分对话');
+          return;
+        }
+        notice('已导入 ' + clean.length + ' 条，合并后共 ' + merged.length + ' 条，页面即将刷新');
+        setTimeout(function () { location.reload(); }, 800);
+      };
+      fr.readAsText(f);
+      file.value = '';
+    });
+  }
+
+  function notice(text) {
+    var t = document.getElementById('toast');
+    if (t) {
+      t.textContent = text;
+      t.classList.add('show');
+      clearTimeout(notice._t);
+      notice._t = setTimeout(function () { t.classList.remove('show'); }, 2600);
+      return;
+    }
+    console.log('[p2]', text);
+  }
+
+  function buildStats() {
+    var composer = document.getElementById('composer');
+    if (!composer || document.getElementById('p2-stats')) return;
+    var box = document.createElement('div');
+    box.id = 'p2-stats';
+    box.className = 'p2-stats';
+    composer.appendChild(box);
+  }
+
+  function renderStats(s) {
+    var box = document.getElementById('p2-stats');
+    if (!box) return;
+    var model = (document.getElementById('model-select') || {}).value || '';
+    var parts = [];
+    if (model) parts.push('<b>' + model + '</b>');
+    parts.push('耗时 ' + fmtMs(s.latencyMs) + '（首字 ' + fmtMs(s.ttftMs) + '）');
+    if (s.usage) parts.push(fmtNum(s.usage.input) + ' → ' + fmtNum(s.usage.output) + ' tok');
+    if (s.cost) parts.push('约 ' + fmtCost(s.cost.usd));
+    if (s.cache && (s.cache.read || s.cache.write)) {
+      parts.push('缓存命中 ' + fmtNum(s.cache.read) + ' tok');
+    }
+    if (s.tools && s.tools.length) parts.push('工具 ' + s.tools.join('、'));
+    var line = '上次请求：' + parts.join(' · ');
+    var acc = totalCalls ? ' <span class="p2-acc">｜ 本页累计 ' + totalCalls + ' 次 ≈ ' + fmtCost(totalCost) + '</span>' : '';
+    box.innerHTML = line + acc;
+    box.style.display = 'block';
+  }
+
+  /* ---------------- 请求统计：旁路监听 SSE ---------------- */
+
+  function track(resp) {
+    if (!resp || !resp.body || typeof resp.clone !== 'function') return;
+    var clone;
+    try { clone = resp.clone(); } catch (e) { return; }
+    var reader = clone.body.getReader();
+    var dec = new TextDecoder();
+    var buf = '';
+    var stats = { usage: null, cost: null, cache: null, latencyMs: 0, ttftMs: 0, tools: [] };
+
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) { flush(); return; }
+        buf += dec.decode(r.value, { stream: true });
+        var out = parseSSE(buf, '');
+        buf = out.rest;
+        out.events.forEach(handle);
+        return pump();
+      }).catch(function () { /* 上游或用户中断，忽略 */ });
+    }
+
+    function flush() {
+      var out = parseSSE(buf, '\n\n');
+      out.events.forEach(handle);
+    }
+
+    function handle(ev) {
+      if (!ev) return;
+      if (ev.type === 'done') {
+        stats.usage = ev.usage || null;
+        stats.cost = ev.cost || null;
+        stats.cache = ev.cache || null;
+        stats.latencyMs = ev.latencyMs || 0;
+        stats.ttftMs = ev.ttftMs || 0;
+      } else if (ev.type === 'tool_calls' && Array.isArray(ev.calls)) {
+        ev.calls.forEach(function (c) { if (c && c.name) stats.tools.push(c.name); });
+      }
+      // 生成结束才更新，避免中途刷新统计条
+      if (ev.type === 'done') {
+        totalCalls += 1;
+        if (stats.cost && typeof stats.cost.usd === 'number') totalCost += stats.cost.usd;
+        renderStats(stats);
+      }
+    }
+
+    pump();
+  }
+
+  function wrapFetch() {
+    if (!window.fetch || window.fetch.__p2wrapped) return;
+    var orig = window.fetch;
+    var wrapped = function (input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url) || '';
+      var p = orig.apply(this, arguments);
+      if (url.indexOf('/api/chat') < 0) return p;
+      return p.then(function (resp) { track(resp); return resp; });
+    };
+    wrapped.__p2wrapped = true;
+    window.fetch = wrapped;
+  }
+
+  /* ---------------- 对话改名 ---------------- */
+
+  function bindRename() {
+    var list = document.getElementById('conv-list');
+    if (!list) return;
+    list.addEventListener('dblclick', function (e) {
+      var item = e.target && e.target.closest ? e.target.closest('.conv-item') : null;
+      if (!item || !item.dataset.cid) return;
+      e.preventDefault();
+      var titleEl = item.querySelector('.conv-title');
+      var list2 = readConvs();
+      var conv = list2.filter(function (c) { return c.id === item.dataset.cid; })[0];
+      if (!conv) return;
+      var next = window.prompt('新的对话名称：', conv.title || '未命名对话');
+      if (next === null) return;
+      next = String(next).trim();
+      if (!next || next === conv.title) return;
+      conv.title = next.slice(0, 60);
+      conv.updatedAt = Date.now();
+      try {
+        writeConvs(list2);
+      } catch (err) {
+        notice('本地空间不足，改名没保存成功');
+        return;
+      }
+      if (titleEl) titleEl.textContent = conv.title;
+      notice('已改名，正在刷新以同步侧栏…');
+      setTimeout(function () { location.reload(); }, 600);
+    });
+  }
+
+  /* ---------------- 启动 ---------------- */
+
+  function boot() {
+    ensureStyle();
+    buildIO();
+    buildStats();
+    wrapFetch();
+    bindRename();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+
+  // 供测试使用（正常使用不会碰到）
+  window.__p2 = { mergeConvs: mergeConvs, parseSSE: parseSSE, fmtCost: fmtCost, fmtMs: fmtMs };
+})();
