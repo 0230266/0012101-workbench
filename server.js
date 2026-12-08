@@ -125,6 +125,13 @@ function providerConfigKey(pid) {
   return typeof k === 'string' && k.trim() ? k.trim() : '';
 }
 
+// config.json 里的 baseUrl 也认：原来只认 apiKey，写了 baseUrl 等于白写
+function providerConfigBase(pid) {
+  const cfg = loadConfig();
+  const b = cfg && cfg.providers && cfg.providers[pid] && cfg.providers[pid].baseUrl;
+  return typeof b === 'string' && b.trim() ? b.trim() : '';
+}
+
 /* ------------------------------------------------------------------ */
 /* 通用工具                                                             */
 /* ------------------------------------------------------------------ */
@@ -462,10 +469,11 @@ async function streamAnthropic(opts, res, stats, signal) {
 
 async function streamGemini(opts, res, stats, signal) {
   const { baseUrl, apiKey, model, messages, temperature, maxTokens, system } = opts;
+  // key 放请求头，别塞进 URL：查询串会进代理日志、Referer 和浏览器历史
   const url =
     normBase(baseUrl) +
     '/models/' + encodeURIComponent(model) +
-    ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(apiKey);
+    ':streamGenerateContent?alt=sse';
 
   const payload = { contents: toGeminiContents(messages) };
   if (system && String(system).trim()) payload.systemInstruction = { parts: [{ text: String(system) }] };
@@ -476,7 +484,7 @@ async function streamGemini(opts, res, stats, signal) {
 
   const resp = await fetchUpstream(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
     signal,
     body: JSON.stringify(payload),
   });
@@ -509,7 +517,7 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
   const p = PROVIDERS.find((x) => x.id === provider);
   if (!p) throw new Error('未知的服务商');
   const key = String(apiKey || '').trim() || providerConfigKey(provider);
-  const base = normBase(baseUrl || p.baseUrl);
+  const base = normBase(baseUrl || providerConfigBase(provider) || p.baseUrl);
   if (!base) throw new Error('请填写 Base URL');
   const badBase = checkBaseUrl(base);
   if (badBase) throw new Error(badBase);
@@ -522,7 +530,8 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
     headers['x-api-key'] = key;
     headers['anthropic-version'] = '2023-06-01';
   } else if (p.kind === 'gemini') {
-    url = base + '/models?key=' + encodeURIComponent(key);
+    url = base + '/models';
+    headers['x-goog-api-key'] = key;
   } else {
     url = base + '/models';
     if (key) headers.authorization = 'Bearer ' + key;
@@ -559,7 +568,7 @@ async function handleChat(req, res) {
   if (!p) return json(res, 400, { error: '未知的服务商' });
 
   const apiKey = String(body.apiKey || '').trim() || providerConfigKey(p.id);
-  const baseUrl = normBase(body.baseUrl || p.baseUrl);
+  const baseUrl = normBase(body.baseUrl || providerConfigBase(p.id) || p.baseUrl);
   const model = String(body.model || '').trim();
 
   if (!model) return json(res, 400, { error: '请选择或填写模型 ID' });
@@ -658,6 +667,7 @@ function sendProviders(res) {
       models: p.models,
       allowEmptyKey: !!p.allowEmptyKey,
       serverKey: !!providerConfigKey(p.id),
+      serverBaseUrl: providerConfigBase(p.id),
       hasServerConfig: !!(cfg.providers && cfg.providers[p.id]),
     })),
   });
