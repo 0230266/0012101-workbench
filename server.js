@@ -12,6 +12,10 @@ const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONFIG_PATH = path.join(__dirname, 'config.json');
+// 单次上游请求的最长等待时间；超时后中断并提示，避免连接一直挂着
+const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 180000);
+// 只接受本机页面发起的跨域请求，挡住其它网页借用本地服务
+const ALLOWED_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -97,10 +101,20 @@ const PROVIDERS = [
   },
 ];
 
+const CONFIG_CACHE = { mtime: 0, data: {} };
+
 function loadConfig() {
   try {
-    return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    const st = fs.statSync(CONFIG_PATH);
+    // 文件没变就直接用缓存：原来每个请求都要读盘，/api/providers 一次读 11 遍
+    if (st.mtimeMs === CONFIG_CACHE.mtime) return CONFIG_CACHE.data;
+    const data = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    CONFIG_CACHE.data = data && typeof data === 'object' ? data : {};
+    CONFIG_CACHE.mtime = st.mtimeMs;
+    return CONFIG_CACHE.data;
   } catch {
+    CONFIG_CACHE.data = {};
+    CONFIG_CACHE.mtime = 0;
     return {};
   }
 }
@@ -126,13 +140,77 @@ function normBase(u) {
   return s;
 }
 
-function readJson(req) {
+// Base URL 只放行 http/https、不带账号密码，避免被塞进 file:// 之类的地址
+function checkBaseUrl(base) {
+  if (!base) return '请先填写 Base URL';
+  let parsed;
+  try {
+    parsed = new URL(base);
+  } catch {
+    return 'Base URL 不是合法地址';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return 'Base URL 只支持 http / https';
+  }
+  if (parsed.username || parsed.password) {
+    return 'Base URL 不要带账号密码，密钥请填在 API Key 里';
+  }
+  return '';
+}
+
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // 命令行 / 本机脚本没有 Origin，放行
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  // 端口换了（PORT=8788）时仍认本机地址
+  try {
+    const o = new URL(origin);
+    return (o.hostname === '127.0.0.1' || o.hostname === 'localhost') && o.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+// 带超时的 fetch：同时保留调用方传入的中断信号
+async function fetchWithTimeout(url, opts) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => {
+    try { ac.abort(new Error('上游超时，超过 ' + Math.round(UPSTREAM_TIMEOUT_MS / 1000) + ' 秒没有响应')); } catch { /* noop */ }
+  }, UPSTREAM_TIMEOUT_MS);
+  const outer = opts && opts.signal;
+  const onOuterAbort = () => { try { ac.abort(new Error('已停止生成')); } catch { /* noop */ } };
+  if (outer) {
+    if (outer.aborted) onOuterAbort();
+    else outer.addEventListener('abort', onOuterAbort, { once: true });
+  }
+  try {
+    return await fetch(url, { ...opts, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+    if (outer) outer.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+// 429 / 5xx 退避重试一次；此时还没开始读流，重试不会产生重复输出
+async function fetchUpstream(url, opts) {
+  let resp = await fetchWithTimeout(url, opts);
+  if (resp.status === 429 || resp.status >= 500) {
+    const retryAfter = Number(resp.headers.get('retry-after'));
+    const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : 800;
+    await resp.text().catch(() => '');
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    resp = await fetchWithTimeout(url, opts);
+  }
+  return resp;
+}
+
+function readJson(req, limitBytes = 50 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > 50 * 1024 * 1024) {
+      if (size > limitBytes) {
         reject(new Error('请求体过大'));
         req.destroy();
         return;
@@ -287,7 +365,7 @@ async function streamOpenAI(opts, res, stats, signal) {
     else base.max_tokens = maxTokens;
   }
 
-  let resp = await fetch(url, {
+  let resp = await fetchUpstream(url, {
     method: 'POST',
     headers,
     signal,
@@ -297,7 +375,7 @@ async function streamOpenAI(opts, res, stats, signal) {
   // 部分兼容网关不认识 stream_options，去掉后重试一次
   if (resp.status === 400 || resp.status === 422) {
     await resp.text().catch(() => '');
-    resp = await fetch(url, {
+    resp = await fetchWithTimeout(url, {
       method: 'POST',
       headers,
       signal,
@@ -345,7 +423,7 @@ async function streamAnthropic(opts, res, stats, signal) {
     payload.temperature = Math.max(0, Math.min(1, temperature));
   }
 
-  const resp = await fetch(url, {
+  const resp = await fetchUpstream(url, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -396,7 +474,7 @@ async function streamGemini(opts, res, stats, signal) {
   if (maxTokens) gc.maxOutputTokens = maxTokens;
   if (Object.keys(gc).length) payload.generationConfig = gc;
 
-  const resp = await fetch(url, {
+  const resp = await fetchUpstream(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     signal,
@@ -433,6 +511,8 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
   const key = String(apiKey || '').trim() || providerConfigKey(provider);
   const base = normBase(baseUrl || p.baseUrl);
   if (!base) throw new Error('请填写 Base URL');
+  const badBase = checkBaseUrl(base);
+  if (badBase) throw new Error(badBase);
   if (!key && !p.allowEmptyKey) throw new Error('缺少 API Key');
 
   let url;
@@ -448,7 +528,7 @@ async function listModelsFor({ provider, apiKey, baseUrl }) {
     if (key) headers.authorization = 'Bearer ' + key;
   }
 
-  const resp = await fetch(url, { headers });
+  const resp = await fetchUpstream(url, { headers });
   const text = await resp.text().catch(() => '');
   if (!resp.ok) throw new Error(extractError(text) || `HTTP ${resp.status}`);
 
@@ -484,6 +564,8 @@ async function handleChat(req, res) {
 
   if (!model) return json(res, 400, { error: '请选择或填写模型 ID' });
   if (!baseUrl) return json(res, 400, { error: '请先填写 Base URL' });
+  const badBase = checkBaseUrl(baseUrl);
+  if (badBase) return json(res, 400, { error: badBase });
   if (!apiKey && !p.allowEmptyKey) {
     return json(res, 400, { error: `请先在「服务商与密钥」里填写 ${p.name} 的 API Key` });
   }
@@ -540,7 +622,7 @@ function friendlyError(err) {
 
 async function handleListModels(req, res) {
   try {
-    const body = await readJson(req);
+    const body = await readJson(req, 256 * 1024);
     const models = await listModelsFor(body);
     json(res, 200, { ok: true, models });
   } catch (e) {
@@ -551,7 +633,7 @@ async function handleListModels(req, res) {
 async function handleTest(req, res) {
   const t0 = Date.now();
   try {
-    const body = await readJson(req);
+    const body = await readJson(req, 256 * 1024);
     const models = await listModelsFor(body);
     json(res, 200, {
       ok: true,
@@ -592,7 +674,8 @@ function serveStatic(res, pathname) {
   } catch {
     return notFound(res);
   }
-  if (!file.startsWith(PUBLIC_DIR)) return notFound(res);
+  const relInside = path.relative(PUBLIC_DIR, file);
+  if (relInside.startsWith('..') || path.isAbsolute(relInside)) return notFound(res);
   fs.readFile(file, (err, data) => {
     if (err) return notFound(res);
     res.writeHead(200, {
@@ -616,6 +699,10 @@ const server = http.createServer(async (req, res) => {
   } catch { /* noop */ }
 
   try {
+    // 挡住其它网页（含被诱导打开的第三方页面）借用本地服务转发请求
+    if (pathname.startsWith('/api/') && !originAllowed(req)) {
+      return json(res, 403, { error: '来源不被允许：只接受本机工作台页面调用' });
+    }
     if (pathname === '/api/providers' && req.method === 'GET') return sendProviders(res);
     if (pathname === '/api/chat' && req.method === 'POST') return await handleChat(req, res);
     if (pathname === '/api/list-models' && req.method === 'POST') return await handleListModels(req, res);
