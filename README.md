@@ -39,6 +39,7 @@ node server.js
 - **自定义模型 ID**：下拉框选「✎ 自定义模型…」，任何新模型不用改代码。
 - **资料库检索（RAG）**：接入本机文件管理系统的全文检索，把命中片段作为上下文再交给模型；在 `config.json` 配 `rag.baseUrl` 与 `rag.token` 即可。
 - **对话管理**：本地保存全部对话，支持搜索、删除、单条重新生成；全量对话可导出/导入 JSON，按 id 去重合并。
+- **编辑后重发**：点用户气泡右侧的 ✎ 修改提问，这条之后的回答会作废并自动重发。
 - **请求统计**：每条回答显示耗时、首字延迟、输入/输出 tokens、估算费用、缓存命中与工具调用。
 - **图片附件**：支持随消息发送图片，前端自动压到最长边 1280、JPEG 0.82，避免撑爆存储和请求体。
 - **参数面板**：temperature、最大输出 tokens、系统提示词，按需调节。
@@ -62,11 +63,11 @@ node server.js
 │   ├── app.js             前端主逻辑：渲染、Markdown、流式、对比、设置
 │   ├── api-auth.js        给 /api 请求自动带本地 token
 │   ├── notice.js          回答被 max_tokens 截断时提示
-│   ├── p2-ui.js           全量导入导出、统计条、图片附件、双击改名
+│   ├── p2-ui.js           全量导入导出、统计条、图片附件、资料库检索、双击改名、编辑后重发
 │   └── storage-guard.js   localStorage 容量保护
 ├── test/                  node:test 单元测试（安全校验、SSE、价目表）
 ├── .github/workflows/     CI：语法 + 测试 + 冒烟 + 鉴权校验
-├── config.example.json    服务端密钥配置示例
+├── config.example.json    服务端密钥与资料库配置示例
 ├── SECURITY.md            安全说明与漏洞反馈方式
 ├── CHANGELOG.md           版本记录
 ├── 启动工作台.bat
