@@ -5,9 +5,15 @@
   "description": "本地多模型 AI 工作台：一个界面接入 OpenAI / Claude / Gemini / DeepSeek 等多家大模型",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "check": "node --check server.js && node --check public/app.js && node --check public/storage-guard.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/0230266/0012101-workbench.git"
   }
 }
