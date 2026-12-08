@@ -123,7 +123,7 @@ node server.js
 ## 开发
 
 ```powershell
-npm run check     # 四个脚本 + server.js 语法检查
+npm run check     # 三个前端脚本 + server.js 语法检查
 node server.js    # 本地起服务
 ```
 
